@@ -2,7 +2,7 @@
 <img width="226" height="116" alt="2_image" src="https://github.com/user-attachments/assets/c5e339d0-cd11-44d2-b590-56c9fe41cfe4" />
 <img width="222" height="101" alt="3_image" src="https://github.com/user-attachments/assets/89ffcd03-f215-4c87-ab8e-c0c3a901ad4d" />
 
-**GearScore X** 
+**GearScore X** (3.3.5)
 
 **Improved & optimized** addon **replacing** GearScoreLite / GearScore.
 
