@@ -10,6 +10,68 @@ GearScoreX = GSX
 GSX.VERSION = "1.0.0"
 GSX.BOOT_SETTLE_SECONDS = 2
 
+-- Account-wide SavedVariables (declared in TOC).
+function GSX.EnsureDB()
+	if type(GearScoreXDB) ~= "table" then
+		GearScoreXDB = {}
+	end
+	if type(GearScoreXDB.duels) ~= "table" then
+		GearScoreXDB.duels = {}
+	end
+	GSX.db = GearScoreXDB
+	return GearScoreXDB
+end
+
+local function duelKey(name)
+	if not name or name == "" then
+		return nil
+	end
+	return string.lower(name)
+end
+
+function GSX.GetDuelRecord(name)
+	GSX.EnsureDB()
+	local key = duelKey(name)
+	if not key then
+		return nil
+	end
+	return GearScoreXDB.duels[key]
+end
+
+function GSX.HasDuelRecord(name)
+	local rec = GSX.GetDuelRecord(name)
+	return rec and ((rec.wins or 0) > 0 or (rec.losses or 0) > 0)
+end
+
+function GSX.FormatDuelRecord(name)
+	local rec = GSX.GetDuelRecord(name)
+	local wins = rec and (rec.wins or 0) or 0
+	local losses = rec and (rec.losses or 0) or 0
+	return string.format("%d wins, %d losses", wins, losses)
+end
+
+-- won=true → win for player; won=false → loss. Returns display name used as key.
+function GSX.RecordDuelResult(opponentName, won)
+	GSX.EnsureDB()
+	local key = duelKey(opponentName)
+	if not key then
+		return nil
+	end
+	local rec = GearScoreXDB.duels[key]
+	if not rec then
+		rec = { wins = 0, losses = 0, name = opponentName }
+		GearScoreXDB.duels[key] = rec
+	end
+	-- Keep last-seen casing for chat/popup.
+	rec.name = opponentName
+	if won then
+		rec.wins = (rec.wins or 0) + 1
+	else
+		rec.losses = (rec.losses or 0) + 1
+	end
+	return rec
+end
+
 local loadPrinted = false
 local loggedIn = false
 local sawEnteringWorld = false
@@ -101,6 +163,7 @@ frame:SetScript("OnEvent", function(self, event, ...)
 	if event == "ADDON_LOADED" then
 		local name = ...
 		if name == "GearScoreX" then
+			GSX.EnsureDB()
 			-- ExtraFuncs is embedded below (client FrameXML-errors new TOC .lua files).
 			if GSX.InitExtraFuncs then
 				GSX.InitExtraFuncs()
@@ -223,9 +286,13 @@ GearScoreX = GSX
 local ICON_SLOTS = { 13, 14, 16 }
 local ICON_SIZE = 26
 local ICON_GAP = 6
-local EXTRA_HEIGHT = 70
+-- Extra dialog height: GS/icons under buttons + a clear band for W/L above them.
+local EXTRA_HEIGHT = 96
 local BTN_BOTTOM_Y = 16
-local BTN_LIFT = 58
+-- Lift Accept/Decline (+ W/L just above) enough to trim empty space under challenge text,
+-- but not so high that W/L overlaps it (76 was too much; 54 left a large gap).
+local BTN_LIFT = 64
+local WL_ABOVE_BTN = 4
 local PANEL_NAME = "GSXExtraFuncsDuelPanel"
 local ICON_ROW_WIDTH = ICON_SIZE * 3 + ICON_GAP * 2
 
@@ -259,6 +326,47 @@ local function namesMatch(a, b)
 		return false
 	end
 	return string.lower(a) == string.lower(b)
+end
+
+local function ensureWinLossLabel(popup)
+	if not popup then
+		return nil, nil
+	end
+	local holder = popup.gsxWlHolder
+	if not holder then
+		holder = CreateFrame("Frame", nil, popup)
+		holder:SetHeight(18)
+		holder:SetFrameStrata(popup:GetFrameStrata() or "DIALOG")
+		holder:SetFrameLevel((popup:GetFrameLevel() or 1) + 50)
+		holder:Hide()
+		popup.gsxWlHolder = holder
+		local wl = holder:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+		wl:SetAllPoints(holder)
+		wl:SetJustifyH("CENTER")
+		wl:SetJustifyV("MIDDLE")
+		popup.gsxWlFS = wl
+	end
+	return popup.gsxWlFS, holder
+end
+
+local function paintWinLoss(popup, name)
+	if not popup then
+		return
+	end
+	local wl, holder = ensureWinLossLabel(popup)
+	if not wl or not holder then
+		return
+	end
+	if name and GSX.HasDuelRecord and GSX.HasDuelRecord(name) and GSX.FormatDuelRecord then
+		wl:SetText(GSX.FormatDuelRecord(name))
+		wl:SetTextColor(1, 0.82, 0)
+		holder:Show()
+		wl:Show()
+	else
+		wl:SetText("")
+		wl:Hide()
+		holder:Hide()
+	end
 end
 
 local function resolveUnitByName(name)
@@ -443,13 +551,25 @@ local function restorePopupLayout(popup)
 	local name = popup:GetName()
 	local btn1 = _G[name .. "Button1"]
 	local btn2 = _G[name .. "Button2"]
+	local textFS = _G[name .. "Text"]
+	-- Stock 3.3.5 two-button placement.
 	if btn1 then
 		btn1:ClearAllPoints()
 		btn1:SetPoint("BOTTOMRIGHT", popup, "BOTTOM", -6, BTN_BOTTOM_Y)
 	end
-	if btn2 then
+	if btn2 and btn1 then
+		btn2:ClearAllPoints()
+		btn2:SetPoint("LEFT", btn1, "RIGHT", 13, 0)
+	elseif btn2 then
 		btn2:ClearAllPoints()
 		btn2:SetPoint("BOTTOMLEFT", popup, "BOTTOM", 6, BTN_BOTTOM_Y)
+	end
+	if textFS and popup.gsxTextSaved then
+		textFS:ClearAllPoints()
+		textFS:SetPoint("TOP", popup, "TOP", 0, -16)
+		textFS:SetWidth(popup.gsxTextWidth or 290)
+		popup.gsxTextSaved = nil
+		popup.gsxTextWidth = nil
 	end
 	if popup.efBaseHeight then
 		popup:SetHeight(popup.efBaseHeight)
@@ -467,6 +587,13 @@ local function detachPanel()
 	end
 	clearIcons()
 	if popup then
+		if popup.gsxWlFS then
+			popup.gsxWlFS:Hide()
+			popup.gsxWlFS:SetText("")
+		end
+		if popup.gsxWlHolder then
+			popup.gsxWlHolder:Hide()
+		end
 		restorePopupLayout(popup)
 	end
 	activePopup = nil
@@ -493,20 +620,59 @@ local function attachPanel(popup)
 	end
 	popup:SetHeight(popup.efBaseHeight + EXTRA_HEIGHT)
 
-	-- Stock anchors, then lift so GS/icons fit under Accept/Decline.
+	-- Match 3.3.5 StaticPopup 2-button layout (Accept, then Decline to its RIGHT), lifted for room.
 	if btn1 then
 		btn1:ClearAllPoints()
 		btn1:SetPoint("BOTTOMRIGHT", popup, "BOTTOM", -6, BTN_BOTTOM_Y + BTN_LIFT)
 	end
-	if btn2 then
+	if btn2 and btn1 then
+		btn2:ClearAllPoints()
+		btn2:SetPoint("LEFT", btn1, "RIGHT", 13, 0)
+	elseif btn2 then
 		btn2:ClearAllPoints()
 		btn2:SetPoint("BOTTOMLEFT", popup, "BOTTOM", 6, BTN_BOTTOM_Y + BTN_LIFT)
 	end
 
+	-- Keep challenge text pinned to the top so it never sits on the W/L band.
+	local textFS = _G[name .. "Text"]
+	if textFS then
+		if not popup.gsxTextSaved then
+			popup.gsxTextSaved = true
+			popup.gsxTextWidth = textFS:GetWidth() or 290
+		end
+		textFS:ClearAllPoints()
+		textFS:SetPoint("TOP", popup, "TOP", 0, -18)
+		textFS:SetPoint("LEFT", popup, "LEFT", 60, 0)
+		textFS:SetPoint("RIGHT", popup, "RIGHT", -16, 0)
+		textFS:SetWidth(popup.gsxTextWidth or 290)
+		textFS:SetJustifyV("TOP")
+	end
+
+	local _, holder = ensureWinLossLabel(popup)
+	if holder then
+		holder:ClearAllPoints()
+		holder:SetHeight(16)
+		holder:SetFrameStrata(popup:GetFrameStrata() or "DIALOG")
+		holder:SetFrameLevel((popup:GetFrameLevel() or 1) + 50)
+		-- Tightly above Accept/Decline (not up in the challenge-text band).
+		if btn1 and btn2 then
+			holder:SetPoint("BOTTOMLEFT", btn1, "TOPLEFT", 0, WL_ABOVE_BTN)
+			holder:SetPoint("BOTTOMRIGHT", btn2, "TOPRIGHT", 0, WL_ABOVE_BTN)
+		elseif btn1 then
+			holder:SetPoint("BOTTOM", btn1, "TOP", 0, WL_ABOVE_BTN)
+			holder:SetWidth(math.max(200, (btn1:GetWidth() or 120) * 2))
+		else
+			holder:SetPoint("BOTTOM", popup, "BOTTOM", 0, BTN_BOTTOM_Y + BTN_LIFT + 24)
+			holder:SetPoint("LEFT", popup, "LEFT", 24, 0)
+			holder:SetPoint("RIGHT", popup, "RIGHT", -24, 0)
+		end
+	end
+	paintWinLoss(popup, activeName)
+
 	panel:SetParent(popup)
 	panel:SetFrameStrata(popup:GetFrameStrata() or "DIALOG")
 	panel:SetFrameLevel((popup:GetFrameLevel() or 1) + 10)
-	panel:SetHeight(EXTRA_HEIGHT - 12)
+	panel:SetHeight(EXTRA_HEIGHT - 36)
 	panel:ClearAllPoints()
 	-- Anchor under the buttons (not popup bottom) so layout can't drift into the challenge text.
 	if btn1 then
@@ -542,19 +708,42 @@ local function requestScore(unit)
 	paintIcons(unit)
 end
 
+local function paintCachedByName(name)
+	if not name or not GSX.GetCachedByName then
+		return false
+	end
+	local entry, guid = GSX.GetCachedByName(name)
+	if not entry or entry.status ~= "ready" then
+		return false
+	end
+	if guid then
+		activeGuid = guid
+	end
+	paintLabels(entry, "ready")
+	return true
+end
+
 local function bindChallenger(name)
 	if name and name ~= "" then
 		activeName = name
+	end
+	if activePopup then
+		paintWinLoss(activePopup, activeName)
 	end
 	local unit = resolveUnitByName(activeName)
 	activeUnit = unit
 	activeGuid = unit and UnitGUID(unit) or nil
 	if unit then
 		requestScore(unit)
-	else
-		paintLabels(nil, "loading")
-		clearIcons()
+		return
 	end
+	-- No unit yet: still show GS/Res from name cache (e.g. prior mouseover of challenger).
+	if paintCachedByName(activeName) then
+		clearIcons()
+		return
+	end
+	paintLabels(nil, "loading")
+	clearIcons()
 end
 
 local function activateDuelPopup(name)
@@ -652,11 +841,150 @@ local function installHooks()
 	wrapDialogOnShow()
 end
 
+local function printDuelRecord(opponentName)
+	if not opponentName or opponentName == "" then
+		return
+	end
+	local label = GSX.FormatDuelRecord and GSX.FormatDuelRecord(opponentName) or "0 wins, 0 losses"
+	local chat = DEFAULT_CHAT_FRAME
+	if chat then
+		chat:AddMessage(string.format("|cff66ccffGearScore X|r You have %s against %s.", label, opponentName))
+	end
+end
+
+local function stripChatText(msg)
+	if not msg then
+		return ""
+	end
+	msg = string.gsub(msg, "|c%x%x%x%x%x%x%x%x", "")
+	msg = string.gsub(msg, "|r", "")
+	msg = string.gsub(msg, "|H.-|h(.-)|h", "%1")
+	msg = string.gsub(msg, "|T.-|t", "")
+	return msg
+end
+
+-- Turn "%1$s has defeated %2$s in a duel" into a match pattern + positional map.
+local function formatToPattern(fmt)
+	if not fmt or fmt == "" then
+		return nil, nil
+	end
+	local map = {}
+	local n = 0
+	local escaped = string.gsub(fmt, "([%^%$%(%)%%%.%[%]%*%+%-%?])", "%%%1")
+	local pat = string.gsub(escaped, "%%%%%(%d+)%%%$s", function(idx)
+		n = n + 1
+		map[n] = tonumber(idx)
+		return "(.+)"
+	end)
+	pat = string.gsub(pat, "%%%%%s", function()
+		n = n + 1
+		map[n] = n
+		return "(.+)"
+	end)
+	return "^" .. pat .. "%.?$", map
+end
+
+local function matchPositional(fmt, msg)
+	local pat, map = formatToPattern(fmt)
+	if not pat then
+		return nil
+	end
+	local caps = { string.match(msg, pat) }
+	if not caps[1] then
+		return nil
+	end
+	local out = {}
+	for i, cap in ipairs(caps) do
+		local idx = map[i]
+		if idx then
+			out[idx] = cap
+		end
+	end
+	return out
+end
+
+-- Parse CHAT_MSG_SYSTEM using client globals (3.3.5):
+-- DUEL_WINNER_KNOCKOUT = "%1$s has defeated %2$s in a duel"
+-- DUEL_WINNER_RETREAT  = "%2$s has fled from %1$s in a duel"  (%1=winner, %2=fleer/loser)
+local function onDuelSystemMessage(msg)
+	if not msg or msg == "" then
+		return
+	end
+	local me = UnitName("player")
+	if not me then
+		return
+	end
+	msg = stripChatText(msg)
+
+	local knockoutFmt = DUEL_WINNER_KNOCKOUT or "%1$s has defeated %2$s in a duel"
+	local retreatFmt = DUEL_WINNER_RETREAT or "%2$s has fled from %1$s in a duel"
+
+	local caps = matchPositional(retreatFmt, msg)
+	if caps and caps[1] and caps[2] then
+		local winner, fleer = caps[1], caps[2]
+		if namesMatch(fleer, me) then
+			-- Player fled → loss.
+			if GSX.RecordDuelResult then
+				GSX.RecordDuelResult(winner, false)
+			end
+			printDuelRecord(winner)
+		elseif namesMatch(winner, me) then
+			-- Opponent fled → win.
+			if GSX.RecordDuelResult then
+				GSX.RecordDuelResult(fleer, true)
+			end
+			printDuelRecord(fleer)
+		end
+		return
+	end
+
+	-- Fallback retreat wording some private servers still use.
+	local fleer, other = string.match(msg, "^(.+) has fled from a duel with (.+)%.?$")
+	if fleer and other then
+		if namesMatch(fleer, me) then
+			if GSX.RecordDuelResult then
+				GSX.RecordDuelResult(other, false)
+			end
+			printDuelRecord(other)
+		elseif namesMatch(other, me) then
+			if GSX.RecordDuelResult then
+				GSX.RecordDuelResult(fleer, true)
+			end
+			printDuelRecord(fleer)
+		end
+		return
+	end
+
+	caps = matchPositional(knockoutFmt, msg)
+	if not caps or not caps[1] or not caps[2] then
+		local winner, loser = string.match(msg, "^(.+) has defeated (.+) in a duel%.?$")
+		if winner and loser then
+			caps = { [1] = winner, [2] = loser }
+		end
+	end
+	if caps and caps[1] and caps[2] then
+		local winner, loser = caps[1], caps[2]
+		if namesMatch(winner, me) then
+			if GSX.RecordDuelResult then
+				GSX.RecordDuelResult(loser, true)
+			end
+			printDuelRecord(loser)
+		elseif namesMatch(loser, me) then
+			if GSX.RecordDuelResult then
+				GSX.RecordDuelResult(winner, false)
+			end
+			printDuelRecord(winner)
+		end
+	end
+end
+
 local function onEvent(self, event, arg1)
 	if event == "DUEL_REQUESTED" then
 		scheduleActivate(arg1)
 	elseif event == "DUEL_FINISHED" then
 		detachPanel()
+	elseif event == "CHAT_MSG_SYSTEM" then
+		onDuelSystemMessage(arg1)
 	elseif event == "PLAYER_TARGET_CHANGED" and activeName and activePopup then
 		local unit = resolveUnitByName(activeName)
 		if unit and unit ~= activeUnit then
@@ -681,7 +1009,13 @@ local function onTicker(self, elapsed)
 	end
 	resolveElapsed = 0
 
+	paintWinLoss(activePopup, activeName)
+
 	local entry = activeGuid and GSX.GetCached and GSX.GetCached(activeGuid)
+	if (not entry or entry.status ~= "ready") and activeName then
+		paintCachedByName(activeName)
+		entry = activeGuid and GSX.GetCached and GSX.GetCached(activeGuid)
+	end
 	if entry and entry.status == "ready" then
 		paintLabels(entry, "ready")
 		if activeUnit then
@@ -696,6 +1030,8 @@ local function onTicker(self, elapsed)
 			activeUnit = unit
 			activeGuid = UnitGUID(unit)
 			requestScore(unit)
+		elseif not paintCachedByName(activeName) then
+			paintLabels(nil, "loading")
 		end
 	elseif activeUnit and GSX.IsRuntimeReady and GSX.IsRuntimeReady() then
 		requestScore(activeUnit)
@@ -712,6 +1048,7 @@ local function buildFrames()
 	eventFrame = CreateFrame("Frame")
 	eventFrame:RegisterEvent("DUEL_REQUESTED")
 	eventFrame:RegisterEvent("DUEL_FINISHED")
+	eventFrame:RegisterEvent("CHAT_MSG_SYSTEM")
 	eventFrame:RegisterEvent("PLAYER_TARGET_CHANGED")
 	eventFrame:SetScript("OnEvent", onEvent)
 end

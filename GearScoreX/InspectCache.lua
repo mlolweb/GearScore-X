@@ -164,6 +164,28 @@ function GSX.GetCached(guid)
 	return nil
 end
 
+-- Ready cache hit by character name (no unit/GUID required). Returns entry, guid.
+function GSX.GetCachedByName(name)
+	if not name or name == "" then
+		return nil, nil
+	end
+	local needle = string.lower(name)
+	for guid, entry in pairs(cache) do
+		if entry and entry.name and string.lower(entry.name) == needle then
+			local fresh = GSX.GetCached(guid)
+			if fresh then
+				return fresh, guid
+			end
+			-- Same rules as display cache: ready real-item score even if TTL lapsed.
+			if entry.status == "ready" and entry.scoredRealItems
+				and entry.scoringRevision == GSX.SCORING_REVISION then
+				return entry, guid
+			end
+		end
+	end
+	return nil, nil
+end
+
 function GSX.InvalidateGuid(guid)
 	if guid then
 		cache[guid] = nil
@@ -454,6 +476,30 @@ function GSX.RescoreIfAggregateMismatch(unit)
 	if entry then
 		refreshOverlaysForGuid(guid)
 	end
+	return entry
+end
+
+-- Re-score from tip-cache / safe links. Captures tips when Inspect is not open.
+-- Used by the 2s mouseover tip refresh (transmog-safe second pass).
+function GSX.RescoreUnitFromLinks(unit)
+	if GSX.IsRuntimeReady and not GSX.IsRuntimeReady() then
+		return nil
+	end
+	if not unit or not UnitExists(unit) or not UnitIsPlayer(unit) then
+		return nil
+	end
+	local guid = UnitGUID(unit)
+	if not guid then
+		return nil
+	end
+	if GSX.PrepareSlotScoreApis then
+		GSX.PrepareSlotScoreApis()
+	end
+	if not isInspectUIOpen() and GSX.CaptureSlotTipLinks then
+		GSX.CaptureSlotTipLinks(unit, true, false)
+	end
+	local entry = scoreUnitToCache(unit, guid)
+	refreshOverlaysForGuid(guid)
 	return entry
 end
 
@@ -1472,6 +1518,11 @@ function GSX.OnCacheUpdate(elapsed)
 	end
 	if pendingInspectTipConfirm then
 		pollInspectTipConfirm()
+	end
+
+	-- Mouseover tip 2s re-score (transmog-safe) — own accumulator, not gated by 0.1s queue tick.
+	if GSX.WatchMouseoverTipRefresh then
+		GSX.WatchMouseoverTipRefresh(elapsed)
 	end
 
 	processElapsed = processElapsed + elapsed
