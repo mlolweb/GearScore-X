@@ -13,6 +13,9 @@ local lastAppliedStatus = nil
 local lastAppliedGs = nil
 local lastAppliedIlvl = nil
 local lastAppliedRes = nil
+local tipRefreshElapsed = 0
+local tipRefreshGuid = nil
+local TIP_REFRESH_INTERVAL = 2
 
 local string_find = string.find
 local string_gsub = string.gsub
@@ -296,6 +299,10 @@ function GSX.HookSetUnit(tooltip)
 	end
 
 	tooltipUnitGuid = UnitGUID(unit)
+	if tipRefreshGuid ~= tooltipUnitGuid then
+		tipRefreshGuid = tooltipUnitGuid
+		tipRefreshElapsed = 0
+	end
 
 	hookBusy = true
 	local entry, status = GSX.RequestUnitScore(unit, GSX.PRIORITY_MOUSEOVER)
@@ -307,6 +314,55 @@ function GSX.HookSetUnit(tooltip)
 		entry and entry.ilvl,
 		entry and entry.resilience
 	)
+	hookBusy = false
+end
+
+-- While a player unit tip is open, re-score every 2s (tip-cache / real items) and refresh the line.
+function GSX.WatchMouseoverTipRefresh(elapsed)
+	if not GameTooltip or not GameTooltip:IsShown() then
+		tipRefreshElapsed = 0
+		return
+	end
+	local tipName, tipUnit = GameTooltip:GetUnit()
+	if not tipUnit or not UnitExists(tipUnit) or not UnitIsPlayer(tipUnit) then
+		tipRefreshElapsed = 0
+		return
+	end
+	local guid = UnitGUID(tipUnit)
+	if not guid then
+		tipRefreshElapsed = 0
+		return
+	end
+	if tipRefreshGuid ~= guid then
+		tipRefreshGuid = guid
+		tipRefreshElapsed = 0
+	end
+	tipRefreshElapsed = tipRefreshElapsed + (elapsed or 0)
+	if tipRefreshElapsed < TIP_REFRESH_INTERVAL then
+		return
+	end
+	tipRefreshElapsed = 0
+	if GSX.IsRuntimeReady and not GSX.IsRuntimeReady() then
+		return
+	end
+
+	local entry
+	if GSX.RescoreUnitFromLinks then
+		entry = GSX.RescoreUnitFromLinks(tipUnit)
+	end
+	if not entry and GSX.RequestUnitScore then
+		entry = GSX.RequestUnitScore(tipUnit, GSX.PRIORITY_MOUSEOVER)
+	end
+	if not entry then
+		return
+	end
+	if hookBusy then
+		return
+	end
+	hookBusy = true
+	applyUnitScoreLine(GameTooltip, entry, entry.status or "ready")
+	setLastApplied(guid, entry.status, entry.gs, entry.ilvl, entry.resilience)
+	GameTooltip:Show()
 	hookBusy = false
 end
 
@@ -413,6 +469,8 @@ function GSX.InitTooltips()
 
 	GameTooltip:HookScript("OnHide", function(tip)
 		tooltipUnitGuid = nil
+		tipRefreshGuid = nil
+		tipRefreshElapsed = 0
 		setLastApplied(nil, nil, nil, nil, nil)
 		hideUnitTipSeparator(tip)
 	end)

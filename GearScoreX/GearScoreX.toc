@@ -3,6 +3,7 @@
 ## Notes: GearScore, iLvl, and Resilience for mouseover, Inspect, and duel requests.
 ## Author: Sorcher @ Icecrown
 ## Version: 1.0.0
+## SavedVariables: GearScoreXDB
 
 Score.lua
 InspectCache.lua
