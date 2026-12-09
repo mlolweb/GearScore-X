@@ -141,6 +141,13 @@ local function now()
 	return GetTime()
 end
 
+-- GearScore 0 is not a score. Combat NotifyInspect / empty gear often sums to 0.
+local function isDisplayedScore(gs)
+	return type(gs) == "number" and gs > 0
+end
+
+GSX.IsDisplayedScore = isDisplayedScore
+
 local function isCacheFresh(entry)
 	if not entry or entry.status ~= "ready" then
 		return false
@@ -148,14 +155,31 @@ local function isCacheFresh(entry)
 	return (now() - (entry.time or 0)) < GSX.CACHE_TTL
 end
 
+-- A ready entry whose GearScore is 0 must not be treated as a cached score.
+local function purgeZeroScore(guid)
+	local entry = guid and cache[guid]
+	if entry and entry.status == "ready" and not isDisplayedScore(entry.gs) then
+		cache[guid] = nil
+		return true
+	end
+	return false
+end
+
 function GSX.GetCached(guid)
 	if not guid then
+		return nil
+	end
+	if purgeZeroScore(guid) then
 		return nil
 	end
 	local entry = cache[guid]
 	if entry and entry.status == "ready" and isCacheFresh(entry) then
 		-- Drop pre-transmog / inverted-resolution / unknown-origin scores.
 		if not entry.scoredRealItems or entry.scoringRevision ~= GSX.SCORING_REVISION then
+			cache[guid] = nil
+			return nil
+		end
+		if not isDisplayedScore(entry.gs) then
 			cache[guid] = nil
 			return nil
 		end
@@ -177,7 +201,8 @@ function GSX.GetCachedByName(name)
 				return fresh, guid
 			end
 			-- Same rules as display cache: ready real-item score even if TTL lapsed.
-			if entry.status == "ready" and entry.scoredRealItems
+			-- GearScore 0 is not a score (purged above, checked again for the local ref).
+			if entry.status == "ready" and isDisplayedScore(entry.gs) and entry.scoredRealItems
 				and entry.scoringRevision == GSX.SCORING_REVISION then
 				return entry, guid
 			end
@@ -282,7 +307,7 @@ function GSX.ScheduleSlotTipCapture(unit, delay, fresh)
 		GSX.CaptureSlotTipLinks(unit, true)
 	end
 
-	local entry = scoreUnitToCache(unit, guid)
+	local entry, zeroRejected = scoreUnitToCache(unit, guid)
 	refreshOverlaysForGuid(guid)
 
 	local spacing = delay or CONFIRM_FOLLOWUP
@@ -290,7 +315,7 @@ function GSX.ScheduleSlotTipCapture(unit, delay, fresh)
 		spacing = CONFIRM_FOLLOWUP
 	end
 	scheduleFollowUp(unit, guid, entry, spacing, 0, RETRY_MAX)
-	return entry
+	return entry, zeroRejected
 end
 
 -- Background refresh: keep showing current ready cache; replace only if new sum differs.
@@ -352,13 +377,14 @@ local function scoreInspectFromSafeLinks(unit, guid, prev)
 	if GSX.PrepareSlotScoreApis then
 		GSX.PrepareSlotScoreApis()
 	end
-	local prevGs = prev and prev.status == "ready" and prev.gs or nil
-	local prevIlvl = prev and prev.status == "ready" and prev.ilvl or nil
+	local prevGs = prev and prev.status == "ready" and isDisplayedScore(prev.gs) and prev.gs or nil
+	local prevIlvl = prev and prev.status == "ready" and isDisplayedScore(prev.gs) and prev.ilvl or nil
 	local name = UnitName(unit) or (prev and prev.name)
 	local newGs, newIlvl = GSX.GetScore(name, unit)
 	local entry
-	if prevGs ~= nil and newGs ~= nil
-		and (newGs or 0) == (prevGs or 0) and (newIlvl or 0) == (prevIlvl or 0) then
+	-- Equal non-zero sums: keep the cached entry. A 0 sum is not a publishable score.
+	if prevGs ~= nil and isDisplayedScore(newGs)
+		and newGs == prevGs and (newIlvl or 0) == (prevIlvl or 0) then
 		entry = prev
 	else
 		entry = scoreUnitToCache(unit, guid)
@@ -460,7 +486,17 @@ local function rescoreIfAggregateMismatch(unit, guid, entry)
 	if freshGs == nil then
 		return entry
 	end
-	if (freshGs or 0) == (entry.gs or 0) and (freshIlvl or 0) == (entry.ilvl or 0) then
+	-- Empty combat inspect sums to 0. Keep a real cached score; do not wipe it.
+	if not isDisplayedScore(freshGs) then
+		if isDisplayedScore(entry.gs) then
+			return entry
+		end
+		if entry.status == "ready" then
+			cache[guid] = nil
+		end
+		return nil
+	end
+	if freshGs == entry.gs and (freshIlvl or 0) == (entry.ilvl or 0) then
 		return entry
 	end
 	cache[guid] = nil
@@ -664,26 +700,58 @@ local function getDisplayCache(guid)
 	if cached then
 		return cached
 	end
+	if purgeZeroScore(guid) then
+		return nil
+	end
 	local entry = guid and cache[guid]
-	if entry and entry.status == "ready" and entry.scoredRealItems
+	if entry and entry.status == "ready" and isDisplayedScore(entry.gs) and entry.scoredRealItems
 		and entry.scoringRevision == GSX.SCORING_REVISION then
 		return entry
 	end
 	return nil
 end
 
+-- Returns entry, zeroRejected.
+-- zeroRejected: computed GearScore was 0 (or less). Nothing was written.
+-- A previous non-zero ready score is kept and returned instead.
 scoreUnitToCache = function(unit, guid)
 	local name = UnitName(unit) or (cache[guid] and cache[guid].name) or "?"
 	local gs, ilvl, resilience = GSX.GetScore(name, unit)
 	if gs == nil then
 		return nil
 	end
+	if not isDisplayedScore(gs) then
+		local prev = cache[guid]
+		-- startInspect flips status to loading but leaves the previous gs in place.
+		if prev and isDisplayedScore(prev.gs) and prev.scoredRealItems
+			and prev.scoringRevision == GSX.SCORING_REVISION then
+			if prev.status ~= "ready" then
+				prev.status = "ready"
+				prev.reason = nil
+				prev.nextRetry = nil
+				notifyListeners(guid, prev)
+			end
+			return prev
+		end
+		-- Drop a stored 0. Keep a loading / oor placeholder so the tip stays on "..." / OOR.
+		if prev then
+			prev.gs = nil
+			prev.ilvl = nil
+			prev.scoredRealItems = nil
+			prev.scoringRevision = nil
+			if prev.status == "ready" then
+				prev.status = nil
+				prev.reason = nil
+			end
+		end
+		return nil, true
+	end
 	local entry = cache[guid]
 	if not entry then
 		entry = {}
 		cache[guid] = entry
 	end
-	entry.gs = gs or 0
+	entry.gs = gs
 	entry.ilvl = ilvl or 0
 	entry.resilience = resilience or 0
 	entry.time = now()
@@ -776,18 +844,32 @@ local function finishInFlightSuccess(unit, guid, epoch)
 	local preempt = inFlight.preemptInspect
 	local restoreUnit = inFlight.restoreUnit
 	local restoreGuid = inFlight.restoreGuid
-	local entry
+	local entry, zeroRejected
 	if preempt then
 		-- Mouseover during Inspect: score from inv links only (no SetInventoryItem), then restore.
-		entry = scoreUnitToCache(unit, guid)
+		entry, zeroRejected = scoreUnitToCache(unit, guid)
 	elseif GSX.ScheduleSlotTipCapture then
-		GSX.ScheduleSlotTipCapture(unit, CONFIRM_FOLLOWUP, true)
-		entry = cache[guid]
+		local scored, rejected = GSX.ScheduleSlotTipCapture(unit, CONFIRM_FOLLOWUP, true)
+		zeroRejected = rejected
+		if scored and scored.status == "ready" and isDisplayedScore(scored.gs) then
+			entry = scored
+		else
+			local cached = cache[guid]
+			local placeholder = cached and (cached.status == "loading" or cached.status == "oor")
+			if cached and cached.status == "ready" and isDisplayedScore(cached.gs) then
+				entry = cached
+			elseif zeroRejected or placeholder then
+				-- 0 is not a score, and a loading/oor tip must not become "N/A".
+				entry = nil
+				zeroRejected = true
+			end
+		end
 	else
-		entry = scoreUnitFromSlotTips(unit, guid, true)
+		entry, zeroRejected = scoreUnitFromSlotTips(unit, guid, true)
 	end
 	clearInFlight()
-	if not entry then
+	-- A 0 sum is not cached. Leave loading / empty so the tip stays on "..." / OOR, not "N/A".
+	if not entry and not zeroRejected then
 		failInspect(guid, "score")
 	end
 	-- Restore Inspect unit after mouseover preempt (slot tips come back with buffer).

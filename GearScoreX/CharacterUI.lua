@@ -63,10 +63,14 @@ local function getInspectUnit()
 	return nil
 end
 
+local function shownPlayerScore(entry)
+	return entry and entry.status == "ready" and GSX.IsDisplayedScore and GSX.IsDisplayedScore(entry.gs)
+end
+
 function GSX.UpdateCharacterOverlay()
 	local entry = GSX.RequestUnitScore("player")
-	if entry and entry.status == "ready" then
-		updateOverlayTexts(charGS, charILvl, entry.gs or 0, entry.ilvl or 0, false)
+	if shownPlayerScore(entry) then
+		updateOverlayTexts(charGS, charILvl, entry.gs, entry.ilvl or 0, false)
 	else
 		updateOverlayTexts(charGS, charILvl, nil, nil, true)
 	end
@@ -94,8 +98,8 @@ function GSX.UpdateInspectOverlay()
 	if inspectBoundGuid ~= guid then
 		inspectBoundGuid = guid
 		local cached = GSX.GetCached(guid)
-		if cached and cached.status == "ready" then
-			updateOverlayTexts(inspectGS, inspectILvl, cached.gs or 0, cached.ilvl or 0, false)
+		if shownPlayerScore(cached) then
+			updateOverlayTexts(inspectGS, inspectILvl, cached.gs, cached.ilvl or 0, false)
 		else
 			updateOverlayTexts(inspectGS, inspectILvl, nil, nil, true)
 		end
@@ -106,8 +110,8 @@ function GSX.UpdateInspectOverlay()
 
 	-- Observe Blizzard inspect data only — never RequestUnitScore/NotifyInspect here.
 	local entry, status = GSX.RefreshFromInspectUI(unit)
-	if entry and entry.status == "ready" then
-		updateOverlayTexts(inspectGS, inspectILvl, entry.gs or 0, entry.ilvl or 0, false)
+	if shownPlayerScore(entry) then
+		updateOverlayTexts(inspectGS, inspectILvl, entry.gs, entry.ilvl or 0, false)
 	elseif status == "loading" or (entry and entry.status == "loading") then
 		-- Keep cached numbers if we already painted them; only show ... when nothing ready.
 		if not (entry and entry.gs) then
@@ -276,8 +280,8 @@ GSX.RegisterCacheListener(function(guid, entry)
 	if unit and UnitGUID(unit) == guid then
 		if entry and entry.status == "loading" then
 			updateOverlayTexts(inspectGS, inspectILvl, nil, nil, true)
-		elseif entry and entry.status == "ready" then
-			updateOverlayTexts(inspectGS, inspectILvl, entry.gs or 0, entry.ilvl or 0, false)
+		elseif shownPlayerScore(entry) then
+			updateOverlayTexts(inspectGS, inspectILvl, entry.gs, entry.ilvl or 0, false)
 		elseif entry and entry.status == "failed" then
 			updateOverlayTexts(inspectGS, inspectILvl, nil, nil, false)
 		else

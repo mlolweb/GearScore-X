@@ -760,6 +760,7 @@ function GSX.GetScore(Name, Target)
 
 	Resilience = Resilience + setBonusResilience(setInfo) + auraResilience(Target)
 
+	-- 0 means empty / unscored gear (common in combat). Callers must not cache it.
 	if (GearScore <= 0) and (Name ~= playerName) then
 		return 0, 0, floor(Resilience)
 	elseif (Name == playerName) and (GearScore <= 0) then

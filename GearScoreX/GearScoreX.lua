@@ -513,15 +513,28 @@ local function paintIcons(unit)
 	end
 end
 
+local function hasPlayerScore(entry)
+	if not entry then
+		return false
+	end
+	if GSX.IsDisplayedScore then
+		return GSX.IsDisplayedScore(entry.gs)
+	end
+	return type(entry.gs) == "number" and entry.gs > 0
+end
+
 local function paintLabels(entry, status)
 	ensurePanel()
 	local st = status or (entry and entry.status)
-	if entry and entry.status == "ready" and entry.gs ~= nil then
+	-- GearScore 0 is not a score. Do not paint "GearScore: 0".
+	if entry and entry.status == "ready" and hasPlayerScore(entry) then
 		st = "ready"
+	elseif st == "ready" then
+		st = "loading"
 	end
 
-	if st == "ready" and entry then
-		local gs = entry.gs or 0
+	if st == "ready" and hasPlayerScore(entry) then
+		local gs = entry.gs
 		local r, g, b = 1, 0.82, 0
 		if GSX.GetQualityRGB then
 			r, g, b = GSX.GetQualityRGB(gs)

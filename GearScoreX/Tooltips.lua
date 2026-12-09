@@ -118,6 +118,16 @@ local function showUnitTipSeparator(tooltip, gsLeft)
 	tex:Show()
 end
 
+local function hasPlayerScore(entry)
+	if not entry then
+		return false
+	end
+	if GSX.IsDisplayedScore then
+		return GSX.IsDisplayedScore(entry.gs)
+	end
+	return type(entry.gs) == "number" and entry.gs > 0
+end
+
 local function applyUnitScoreLine(tooltip, entry, status)
 	local leftText, rightText
 	local r, g, b = gray()
@@ -125,12 +135,13 @@ local function applyUnitScoreLine(tooltip, entry, status)
 	local res = 0
 
 	-- Prefer a ready cached score even if a transient status sneaks through.
-	if entry and entry.status == "ready" and entry.gs ~= nil and (st == "oor" or st == "failed" or st == "loading") then
+	-- A GearScore of 0 is not a score (failed combat inspect / empty gear).
+	if entry and entry.status == "ready" and hasPlayerScore(entry) and (st == "oor" or st == "failed" or st == "loading") then
 		st = "ready"
 	end
 
-	if st == "ready" and entry then
-		local gs = entry.gs or 0
+	if st == "ready" and hasPlayerScore(entry) then
+		local gs = entry.gs
 		local ilvl = entry.ilvl or 0
 		res = tonumber(entry.resilience) or 0
 		r, g, b = GSX.GetQualityRGB(gs)
@@ -140,7 +151,8 @@ local function applyUnitScoreLine(tooltip, entry, status)
 	elseif st == "oor" or (entry and entry.reason == "oor") then
 		leftText = LABEL_COL .. "GearScore:" .. LABEL_END .. " " .. (GSX.OOR_TEXT or "...out of range")
 		rightText = ""
-	elseif st == "loading" or st == "starting" then
+	elseif st == "loading" or st == "starting" or st == "ready" then
+		-- "ready" with no positive score (gs 0) keeps the loading line, never "GearScore: 0".
 		leftText = LABEL_COL .. "GearScore:" .. LABEL_END .. " " .. GSX.LOADING_TEXT
 		rightText = ""
 	else
