@@ -50,6 +50,7 @@ local UnitIsPlayer = UnitIsPlayer
 local UnitIsUnit = UnitIsUnit
 local UnitName = UnitName
 local UnitIsFriend = UnitIsFriend
+local UnitFactionGroup = UnitFactionGroup
 local GetInventoryItemLink = GetInventoryItemLink
 local CanInspect = CanInspect
 local CheckInteractDistance = CheckInteractDistance
@@ -61,6 +62,25 @@ local tinsert = tinsert
 local tremove = tremove
 
 local RESOLVE_TOKENS = { "mouseover", "target", "focus", "inspect" }
+
+-- Cross-faction / hostile players cannot be inspected; tip shows N/A (not OOR).
+function GSX.IsEnemyOrOppositeFaction(unit)
+	if not unit or not UnitExists(unit) or not UnitIsPlayer(unit) then
+		return false
+	end
+	if UnitIsUnit(unit, "player") then
+		return false
+	end
+	if not UnitIsFriend("player", unit) then
+		return true
+	end
+	local mine = UnitFactionGroup("player")
+	local theirs = UnitFactionGroup(unit)
+	if mine and theirs and mine ~= theirs then
+		return true
+	end
+	return false
+end
 
 function GSX.GetLoadingDisplay()
 	return GSX.LOADING_TEXT
@@ -581,6 +601,9 @@ function GSX.EnqueueInspect(unit, priority)
 		return false
 	end
 	if UnitIsUnit(unit, "player") then
+		return false
+	end
+	if GSX.IsEnemyOrOppositeFaction(unit) then
 		return false
 	end
 	local guid = UnitGUID(unit)
@@ -1320,8 +1343,32 @@ function GSX.RequestUnitScore(unit, priority)
 		return entry, entry and entry.status == "ready" and "ready" or "loading"
 	end
 
-	local inRange = canInspectUnit(unit)
 	local displayCache = getDisplayCache(guid)
+
+	-- Enemy / opposite faction: not inspectable. Cached score may still show; else N/A (not OOR).
+	if GSX.IsEnemyOrOppositeFaction(unit) then
+		if displayCache then
+			return displayCache, "ready"
+		end
+		local entry = cache[guid]
+		if entry and entry.status == "failed" and entry.reason == "faction" then
+			entry.name = UnitName(unit) or entry.name
+			return entry, "failed"
+		end
+		entry = entry or {}
+		entry.status = "failed"
+		entry.reason = "faction"
+		entry.name = UnitName(unit) or entry.name
+		entry.time = now()
+		entry.nextRetry = nil
+		entry.gs = nil
+		entry.ilvl = nil
+		cache[guid] = entry
+		notifyListeners(guid, entry)
+		return entry, "failed"
+	end
+
+	local inRange = canInspectUnit(unit)
 
 	-- Out of range: show prior mouseover cache; never wipe it for missing tip links.
 	if not inRange then
@@ -1430,6 +1477,11 @@ function GSX.WatchMouseoverLoading()
 		notifyListeners(guid, displayCache)
 		return
 	end
+	-- Enemy / opposite faction: do not retry NotifyInspect.
+	if GSX.IsEnemyOrOppositeFaction("mouseover") then
+		GSX.RequestUnitScore("mouseover", PRIORITY_MOUSEOVER)
+		return
+	end
 	if displayCache and not canInspectUnit("mouseover") then
 		notifyListeners(guid, displayCache)
 		return
@@ -1450,7 +1502,9 @@ function GSX.WatchMouseoverLoading()
 	-- Clear backoff and retry at top priority while tip shows ... / N/A / OOR.
 	if entry then
 		entry.nextRetry = nil
-		if entry.status == "failed" or entry.status == "oor" or entry.reason == "inspect_ui_busy" then
+		if entry.reason == "faction" then
+			-- Keep faction N/A; RequestUnitScore short-circuits.
+		elseif entry.status == "failed" or entry.status == "oor" or entry.reason == "inspect_ui_busy" then
 			entry.status = nil
 			entry.reason = nil
 		elseif entry.status == "loading" and not isActivelyPending(guid) then
