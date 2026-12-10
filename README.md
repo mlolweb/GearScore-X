@@ -14,6 +14,7 @@
 
 - (PvP) If players have Resilience it will show on tooltip.
 - (PvP) Duel requests will show GearScore, Resilience and icons for both trinkets and main-hand weapon of the challenger.
+- (PvP) Keeps score of everyone you duel.
 
 ...*remember to disable GearScoreLite / GearScore.*
 
