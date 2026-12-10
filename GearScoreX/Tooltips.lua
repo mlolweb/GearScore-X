@@ -28,13 +28,42 @@ local IsEquippableItem = IsEquippableItem
 
 local extrasBuf = {}
 local resExtrasBuf = {}
+local duelExtrasBuf = {}
 
--- Label color for "GearScore:" / "Resilience:" (light blue).
+-- Label color for "GearScore:" / "Resilience:" / "Duels:" (light blue).
 local LABEL_COL = "|cff66ccff"
 local LABEL_END = "|r"
+-- Neutral gray for N/A and "...out of range" values.
+local VALUE_GRAY = "|cff9d9d9d"
+local WIN_GREEN = "|cff00ff00"
+local LOSS_GREEN = "|cff008000"
 
 local function gray()
 	return 0.5, 0.5, 0.5
+end
+
+local function tipUnitUnscoreable(tooltip)
+	local _, unit = tooltip:GetUnit()
+	if not unit then
+		return false
+	end
+	if GSX.IsEnemyOrOppositeFaction then
+		return GSX.IsEnemyOrOppositeFaction(unit)
+	end
+	return false
+end
+
+local function formatDuelLine(wins, losses)
+	local w = tonumber(wins) or 0
+	local l = tonumber(losses) or 0
+	local wText = (w > 0) and (WIN_GREEN .. w .. LABEL_END) or tostring(w)
+	local lText = (l > 0) and (LOSS_GREEN .. l .. LABEL_END) or tostring(l)
+	local total = w + l
+	local base = LABEL_COL .. "Duels:" .. LABEL_END .. " " .. wText .. " wins, " .. lText .. " losses"
+	if total > 19 then
+		return base .. " (" .. total .. ")"
+	end
+	return base
 end
 
 local function rgbHex(r, g, b)
@@ -133,6 +162,7 @@ local function applyUnitScoreLine(tooltip, entry, status)
 	local r, g, b = gray()
 	local st = status or (entry and entry.status)
 	local res = 0
+	local unscoreable = tipUnitUnscoreable(tooltip)
 
 	-- Prefer a ready cached score even if a transient status sneaks through.
 	-- A GearScore of 0 is not a score (failed combat inspect / empty gear).
@@ -148,16 +178,21 @@ local function applyUnitScoreLine(tooltip, entry, status)
 		local val = "|cff" .. rgbHex(r, g, b)
 		leftText = LABEL_COL .. "GearScore:" .. LABEL_END .. " " .. val .. gs .. LABEL_END
 		rightText = val .. "(iLevel: " .. ilvl .. ")" .. LABEL_END
+	elseif unscoreable or (entry and entry.reason == "faction") then
+		-- Enemy / opposite faction: gray N/A (not OOR).
+		leftText = LABEL_COL .. "GearScore:" .. LABEL_END .. " " .. VALUE_GRAY .. "N/A" .. LABEL_END
+		rightText = VALUE_GRAY .. "(iLevel: N/A)" .. LABEL_END
 	elseif st == "oor" or (entry and entry.reason == "oor") then
-		leftText = LABEL_COL .. "GearScore:" .. LABEL_END .. " " .. (GSX.OOR_TEXT or "...out of range")
+		leftText = LABEL_COL .. "GearScore:" .. LABEL_END .. " " .. VALUE_GRAY .. (GSX.OOR_TEXT or "...out of range") .. LABEL_END
 		rightText = ""
 	elseif st == "loading" or st == "starting" or st == "ready" then
 		-- "ready" with no positive score (gs 0) keeps the loading line, never "GearScore: 0".
 		leftText = LABEL_COL .. "GearScore:" .. LABEL_END .. " " .. GSX.LOADING_TEXT
 		rightText = ""
 	else
-		leftText = LABEL_COL .. "GearScore:" .. LABEL_END .. " N/A"
-		rightText = "(iLevel: N/A)"
+		-- Other failed / unknown: gray N/A.
+		leftText = LABEL_COL .. "GearScore:" .. LABEL_END .. " " .. VALUE_GRAY .. "N/A" .. LABEL_END
+		rightText = VALUE_GRAY .. "(iLevel: N/A)" .. LABEL_END
 	end
 
 	local left, right, tipName, extraCount = findPrefixedLines(tooltip, "GearScore:", extrasBuf)
@@ -188,6 +223,11 @@ local function applyUnitScoreLine(tooltip, entry, status)
 	if resExtra > 0 then
 		clearLineIndexes(resTipName, resExtrasBuf, resExtra)
 	end
+	local duelLeft, duelRight, duelTipName, duelExtra = findPrefixedLines(tooltip, "Duels:", duelExtrasBuf)
+	if duelExtra > 0 then
+		clearLineIndexes(duelTipName, duelExtrasBuf, duelExtra)
+	end
+
 	if st == "ready" and res > 0 then
 		local resText = LABEL_COL .. "Resilience:" .. LABEL_END .. " " .. res
 		if resLeft then
@@ -198,6 +238,18 @@ local function applyUnitScoreLine(tooltip, entry, status)
 				resRight:SetText(nil)
 				resRight:Hide()
 			end
+		elseif duelLeft then
+			-- Keep Res above Duels: reuse the Duels slot for Res, then re-add Duels below.
+			duelLeft:SetText(resText)
+			duelLeft:SetTextColor(1, 1, 1)
+			duelLeft:Show()
+			if duelRight then
+				duelRight:SetText(nil)
+				duelRight:Hide()
+			end
+			resLeft = duelLeft
+			duelLeft = nil
+			duelRight = nil
 		else
 			tooltip:AddLine(resText, 1, 1, 1)
 		end
@@ -207,6 +259,33 @@ local function applyUnitScoreLine(tooltip, entry, status)
 		if resRight then
 			resRight:SetText(nil)
 			resRight:Hide()
+		end
+	end
+
+	-- Duels below GearScore (or below Resilience when that line is shown).
+	local tipUnitName = select(1, tooltip:GetUnit())
+	local duelName = tipUnitName or (entry and entry.name)
+	local showDuels = duelName and GSX.HasDuelRecord and GSX.HasDuelRecord(duelName)
+	if showDuels then
+		local rec = GSX.GetDuelRecord(duelName)
+		local duelText = formatDuelLine(rec and rec.wins, rec and rec.losses)
+		if duelLeft then
+			duelLeft:SetText(duelText)
+			duelLeft:SetTextColor(1, 1, 1)
+			duelLeft:Show()
+			if duelRight then
+				duelRight:SetText(nil)
+				duelRight:Hide()
+			end
+		else
+			tooltip:AddLine(duelText, 1, 1, 1)
+		end
+	elseif duelLeft then
+		duelLeft:SetText(nil)
+		duelLeft:Hide()
+		if duelRight then
+			duelRight:SetText(nil)
+			duelRight:Hide()
 		end
 	end
 end
