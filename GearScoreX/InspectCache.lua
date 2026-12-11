@@ -1,6 +1,6 @@
 -------------------------------------------------------------------------------
 -- GearScoreX — InspectCache.lua
--- GUID cache + TTL, FIFO NotifyInspect queue, warm-up, INSPECT_READY / poll.
+-- GUID cache + TTL, FIFO NotifyInspect queue, warm-up, INSPECT_TALENT_READY / poll, live tip refresh.
 -------------------------------------------------------------------------------
 
 local GSX = GearScoreX or {}
@@ -15,9 +15,14 @@ GSX.QUEUE_CAP = 10
 GSX.RETRY_BACKOFF_MIN = 5
 GSX.RETRY_BACKOFF_MAX = 10
 GSX.INSPECT_POLL_TRIES = 8
-GSX.INSPECT_TIMEOUT = 4
+GSX.INSPECT_TIMEOUT = 2.5
+-- Live mouseover tip: rescore / hidden slot sweep / re-NotifyInspect rates (seconds).
+GSX.TIP_RESCORE_INTERVAL = 0.25
+GSX.TIP_CAPTURE_INTERVAL = 1.0
+GSX.REINSPECT_INTERVAL = 1.0
+GSX.INSPECT_REPLY_TIMEOUT = 2.0
 -- Bump when slot/tooltip item resolution changes (invalidates prior GUID scores).
-GSX.SCORING_REVISION = 20
+GSX.SCORING_REVISION = 21
 
 -- Loading placeholder on tooltips / overlays
 GSX.LOADING_TEXT = "..."
@@ -95,7 +100,38 @@ local function isInspectUIOpen()
 	return InspectFrame and InspectFrame:IsShown()
 end
 
+-- 3.3.5a: another player's links are visible-item (transmog) links until the
+-- INSPECT_TALENT_READY reply for that GUID lands. Track who owns the inspect buffer.
+local notifyGuid, notifyAt, notifyReplied = nil, 0, true
+local dataGuid = nil
+
+local function noteNotify(unit)
+	local guid = unit and UnitGUID(unit)
+	notifyGuid = guid
+	notifyAt = GetTime()
+	notifyReplied = false
+	if dataGuid ~= guid then
+		dataGuid = nil
+	end
+end
+
+-- Real (inspect-reply) gear is readable for this unit/GUID.
+local function trustedGuid(unit, guid)
+	if unit and UnitIsUnit(unit, "player") then
+		return true
+	end
+	return guid ~= nil and guid == dataGuid
+end
+
+function GSX.HasInspectData(unit)
+	if not unit or not UnitExists(unit) then
+		return false
+	end
+	return trustedGuid(unit, UnitGUID(unit))
+end
+
 local function callNotifyInspect(unit)
+	noteNotify(unit)
 	suppressInspectNotifyHook = true
 	NotifyInspect(unit)
 	suppressInspectNotifyHook = false
@@ -499,6 +535,9 @@ local function rescoreIfAggregateMismatch(unit, guid, entry)
 	if not entry or entry.status ~= "ready" or not unit or not UnitExists(unit) then
 		return entry
 	end
+	if not trustedGuid(unit, guid) then
+		return entry
+	end
 	if not (GSX.HasSlotTipLinkCache and GSX.HasSlotTipLinkCache(unit)) then
 		return entry
 	end
@@ -738,6 +777,15 @@ end
 -- zeroRejected: computed GearScore was 0 (or less). Nothing was written.
 -- A previous non-zero ready score is kept and returned instead.
 scoreUnitToCache = function(unit, guid)
+	-- No inspect reply for this GUID yet: links are transmog/visible items. Never cache them.
+	if not trustedGuid(unit, guid) then
+		local prev = cache[guid]
+		if prev and prev.status == "ready" and isDisplayedScore(prev.gs) and prev.scoredRealItems
+			and prev.scoringRevision == GSX.SCORING_REVISION then
+			return prev
+		end
+		return nil
+	end
 	local name = UnitName(unit) or (cache[guid] and cache[guid].name) or "?"
 	local gs, ilvl, resilience = GSX.GetScore(name, unit)
 	if gs == nil then
@@ -918,25 +966,25 @@ local function pollInFlight()
 	local epoch = inFlight.epoch
 	local guid = inFlight.guid
 	local unit = resolveUnitToken(guid, inFlight.unit)
-	if not unit then
-		if (now() - inFlight.started) >= GSX.INSPECT_TIMEOUT then
-			endInFlightFailed(guid, "lost", epoch)
-		end
+	-- Done only once the inspect reply landed (real items), not on first visible/transmog links.
+	if unit and trustedGuid(unit, guid) and (unitHasGear(unit) or UnitIsUnit(unit, "player")) then
+		finishInFlightSuccess(unit, guid, epoch)
 		return
 	end
-	local hasGear = unitHasGear(unit)
-	inFlight.pollTries = (inFlight.pollTries or 0) + 1
-	if hasGear or inFlight.pollTries >= GSX.INSPECT_POLL_TRIES or (now() - inFlight.started) >= GSX.INSPECT_TIMEOUT then
-		if not inFlight or inFlight.epoch ~= epoch then
-			return
-		end
-		if hasGear or UnitIsUnit(unit, "player") then
-			finishInFlightSuccess(unit, guid, epoch)
-		else
-			if (now() - inFlight.started) >= GSX.INSPECT_TIMEOUT then
-				endInFlightFailed(guid, "empty", epoch)
-			end
-		end
+	if (now() - inFlight.started) < GSX.INSPECT_TIMEOUT then
+		return
+	end
+	if not unit then
+		endInFlightFailed(guid, "lost", epoch)
+		return
+	end
+	-- No reply: mouseover retries (tip stays on "..." / cached score); warm-up backs off.
+	if (inFlight.priority or 0) >= PRIORITY_MOUSEOVER then
+		local preempt, restoreUnit, restoreGuid = inFlight.preemptInspect, inFlight.restoreUnit, inFlight.restoreGuid
+		clearInFlight()
+		finishFlightCleanup(preempt, restoreUnit, restoreGuid)
+	else
+		endInFlightFailed(guid, "noreply", epoch)
 	end
 end
 
@@ -974,6 +1022,7 @@ restoreInspectBuffer = function()
 	if not guid then
 		return
 	end
+	noteNotify(unit)
 	NotifyInspect(unit)
 	-- ScoreInspectUnit waits for readable links / observes; no tip-capture follow-up.
 	GSX.ScoreInspectUnit(unit)
@@ -1104,10 +1153,14 @@ local function startInspect(item)
 		end
 	end
 
-	cache[item.guid] = cache[item.guid] or {}
-	cache[item.guid].status = "loading"
-	cache[item.guid].name = UnitName(unit) or item.name
-	notifyListeners(item.guid, cache[item.guid])
+	local cur = cache[item.guid] or {}
+	cache[item.guid] = cur
+	cur.name = UnitName(unit) or item.name
+	-- Keep showing a real cached score while the fresh inspect reply is pending.
+	if not (cur.status == "ready" and isDisplayedScore(cur.gs)) then
+		cur.status = "loading"
+		notifyListeners(item.guid, cur)
+	end
 
 	local restoreUnit, restoreGuid = nil, nil
 	if preemptInspect and InspectFrame and InspectFrame.unit then
@@ -1687,6 +1740,66 @@ function GSX.OnCacheUpdate(elapsed)
 			enqueueNearby()
 		end
 	end
+end
+
+-- INSPECT_TALENT_READY (no GUID arg in 3.3.5a): the last NotifyInspect target now owns real data.
+local tipCaptureGuid, tipCaptureAt = nil, 0
+function GSX.OnInspectTalentReady()
+	if not notifyGuid or (now() - notifyAt) > 10 then
+		return nil
+	end
+	dataGuid = notifyGuid
+	notifyReplied = true
+	lastInspectScoreGuid = nil
+	tipCaptureGuid = nil
+	-- Drop tip links captured from visible (transmog) items before the reply.
+	if GSX.ClearSlotTipLinks then
+		GSX.ClearSlotTipLinks(dataGuid)
+	end
+	return dataGuid
+end
+
+-- Live tooltip pass (every TIP_RESCORE_INTERVAL while a player tip is shown):
+-- re-NotifyInspect at a safe rate, rescore + cache from real links once the reply is in.
+function GSX.TipRefreshTick(unit, guid)
+	if not unit or not guid or not UnitExists(unit) or UnitGUID(unit) ~= guid then
+		return nil
+	end
+	if GSX.IsEnemyOrOppositeFaction(unit) then
+		return nil
+	end
+	local t = now()
+	-- One request at a time; never over Blizzard Inspect / our queue / in combat / out of range.
+	if not UnitIsUnit(unit, "player") and not inFlight and not observe and not pendingInspectRestore
+		and not isInspectUIOpen() and not (InCombatLockdown and InCombatLockdown())
+		and (t - notifyAt) >= GSX.REINSPECT_INTERVAL
+		and (notifyReplied or (t - notifyAt) >= GSX.INSPECT_REPLY_TIMEOUT)
+		and canInspectUnit(unit) then
+		callNotifyInspect(unit)
+	end
+	if not trustedGuid(unit, guid) then
+		return getDisplayCache(guid)
+	end
+	-- Hidden slot sweep pulls uncached real items into the client item cache (throttled).
+	if GSX.CaptureSlotTipLinks and (tipCaptureGuid ~= guid or (t - tipCaptureAt) >= GSX.TIP_CAPTURE_INTERVAL) then
+		tipCaptureGuid = guid
+		tipCaptureAt = t
+		GSX.CaptureSlotTipLinks(unit, true, false)
+	end
+	return scoreUnitToCache(unit, guid) or getDisplayCache(guid)
+end
+
+-- Track NotifyInspect / ClearInspectPlayer from Blizzard Inspect and other addons.
+hooksecurefunc("NotifyInspect", function(unit)
+	if not suppressInspectNotifyHook then
+		noteNotify(unit)
+	end
+end)
+if ClearInspectPlayer then
+	hooksecurefunc("ClearInspectPlayer", function()
+		dataGuid = nil
+		notifyReplied = true
+	end)
 end
 
 -- Expose priorities for other modules

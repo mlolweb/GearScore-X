@@ -159,6 +159,33 @@ local function tryArmRuntimeReady()
 	becomeRuntimeReady()
 end
 
+-- Inspect reply for guid: score whichever unit token currently points at it.
+local function handleInspectReply(guid)
+	local unit = nil
+	local isInspectUnit = false
+	if InspectFrame and InspectFrame:IsShown() and InspectFrame.unit and UnitGUID(InspectFrame.unit) == guid then
+		unit = InspectFrame.unit
+		isInspectUnit = true
+	elseif UnitExists("mouseover") and UnitGUID("mouseover") == guid then
+		unit = "mouseover"
+	elseif UnitExists("target") and UnitGUID("target") == guid then
+		unit = "target"
+	elseif GameTooltip and GameTooltip:IsShown() then
+		local _, tipUnit = GameTooltip:GetUnit()
+		if tipUnit and UnitExists(tipUnit) and UnitGUID(tipUnit) == guid then
+			unit = tipUnit
+		end
+	end
+	-- Inspect UI: ScoreInspectUnit waits for readable links (no SetInventoryItem).
+	if isInspectUnit then
+		GSX.ScoreInspectUnit(unit)
+	elseif unit then
+		GSX.ScheduleSlotTipCapture(unit, 0.15, true)
+	end
+	GSX.OnInspectReady(guid)
+	GSX.UpdateInspectOverlay()
+end
+
 frame:SetScript("OnEvent", function(self, event, ...)
 	if event == "ADDON_LOADED" then
 		local name = ...
@@ -208,26 +235,12 @@ frame:SetScript("OnEvent", function(self, event, ...)
 		GSX.InvalidatePlayer()
 		GSX.ScheduleSlotTipCapture("player", 0.15, true)
 		GSX.UpdateCharacterOverlay()
-	elseif event == "INSPECT_READY" then
-		local guid = ...
-		local unit = nil
-		local isInspectUnit = false
-		if InspectFrame and InspectFrame:IsShown() and InspectFrame.unit and UnitGUID(InspectFrame.unit) == guid then
-			unit = InspectFrame.unit
-			isInspectUnit = true
-		elseif UnitExists("mouseover") and UnitGUID("mouseover") == guid then
-			unit = "mouseover"
-		elseif UnitExists("target") and UnitGUID("target") == guid then
-			unit = "target"
+	elseif event == "INSPECT_TALENT_READY" or event == "INSPECT_READY" then
+		-- 3.3.5a fires INSPECT_TALENT_READY (no GUID) when the real-gear reply lands.
+		local guid = GSX.OnInspectTalentReady and GSX.OnInspectTalentReady()
+		if guid then
+			handleInspectReply(guid)
 		end
-		-- Inspect UI: ScoreInspectUnit waits for readable links (no SetInventoryItem).
-		if isInspectUnit then
-			GSX.ScoreInspectUnit(unit)
-		elseif unit then
-			GSX.ScheduleSlotTipCapture(unit, 0.15, true)
-		end
-		GSX.OnInspectReady(guid)
-		GSX.UpdateInspectOverlay()
 	elseif event == "UNIT_INVENTORY_CHANGED" then
 		local unit = ...
 		if unit == "player" then
@@ -260,6 +273,7 @@ frame:RegisterEvent("UNIT_INVENTORY_CHANGED")
 frame:RegisterEvent("PLAYER_TARGET_CHANGED")
 frame:RegisterEvent("PARTY_MEMBERS_CHANGED")
 frame:RegisterEvent("RAID_ROSTER_UPDATE")
+frame:RegisterEvent("INSPECT_TALENT_READY")
 
 pcall(function()
 	frame:RegisterEvent("INSPECT_READY")
