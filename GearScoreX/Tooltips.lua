@@ -15,7 +15,6 @@ local lastAppliedIlvl = nil
 local lastAppliedRes = nil
 local tipRefreshElapsed = 0
 local tipRefreshGuid = nil
-local TIP_REFRESH_INTERVAL = 2
 
 local string_find = string.find
 local string_gsub = string.gsub
@@ -391,8 +390,9 @@ function GSX.HookSetUnit(tooltip)
 
 	tooltipUnitGuid = UnitGUID(unit)
 	if tipRefreshGuid ~= tooltipUnitGuid then
+		-- New unit: first live refresh pass on the next frame.
 		tipRefreshGuid = tooltipUnitGuid
-		tipRefreshElapsed = 0
+		tipRefreshElapsed = GSX.TIP_RESCORE_INTERVAL or 0.25
 	end
 
 	hookBusy = true
@@ -408,7 +408,7 @@ function GSX.HookSetUnit(tooltip)
 	hookBusy = false
 end
 
--- While a player unit tip is open, re-score every 2s (tip-cache / real items) and refresh the line.
+-- While a player unit tip is open: re-inspect (~1s), rescore real links (0.25s), update the line in place.
 function GSX.WatchMouseoverTipRefresh(elapsed)
 	if not GameTooltip or not GameTooltip:IsShown() then
 		tipRefreshElapsed = 0
@@ -420,38 +420,33 @@ function GSX.WatchMouseoverTipRefresh(elapsed)
 		return
 	end
 	local guid = UnitGUID(tipUnit)
-	if not guid then
+	if not guid or guid ~= tooltipUnitGuid then
 		tipRefreshElapsed = 0
 		return
 	end
+	local interval = GSX.TIP_RESCORE_INTERVAL or 0.25
 	if tipRefreshGuid ~= guid then
 		tipRefreshGuid = guid
-		tipRefreshElapsed = 0
+		tipRefreshElapsed = interval
 	end
 	tipRefreshElapsed = tipRefreshElapsed + (elapsed or 0)
-	if tipRefreshElapsed < TIP_REFRESH_INTERVAL then
+	if tipRefreshElapsed < interval then
 		return
 	end
 	tipRefreshElapsed = 0
-	if GSX.IsRuntimeReady and not GSX.IsRuntimeReady() then
+	if (GSX.IsRuntimeReady and not GSX.IsRuntimeReady()) or not GSX.TipRefreshTick then
 		return
 	end
 
-	local entry
-	if GSX.RescoreUnitFromLinks then
-		entry = GSX.RescoreUnitFromLinks(tipUnit)
-	end
-	if not entry and GSX.RequestUnitScore then
-		entry = GSX.RequestUnitScore(tipUnit, GSX.PRIORITY_MOUSEOVER)
-	end
-	if not entry then
+	local entry = GSX.TipRefreshTick(tipUnit, guid)
+	if hookBusy or not entry or entry.status ~= "ready" or not hasPlayerScore(entry) then
 		return
 	end
-	if hookBusy then
+	if isSameApplied(guid, entry.status, entry.gs, entry.ilvl, entry.resilience) then
 		return
 	end
 	hookBusy = true
-	applyUnitScoreLine(GameTooltip, entry, entry.status or "ready")
+	applyUnitScoreLine(GameTooltip, entry, "ready")
 	setLastApplied(guid, entry.status, entry.gs, entry.ilvl, entry.resilience)
 	GameTooltip:Show()
 	hookBusy = false

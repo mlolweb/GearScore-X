@@ -239,6 +239,10 @@ function GSX.CaptureSlotTipLinks(unit, overwrite, allowDuringInspect)
 	if not guid then
 		return false
 	end
+	-- Other players: only after their inspect reply (else SetInventoryItem returns transmog items).
+	if GSX.HasInspectData and not GSX.HasInspectData(unit) then
+		return false
+	end
 
 	local tip = getScanTip()
 	local bySlot = slotTipLinks[guid]
