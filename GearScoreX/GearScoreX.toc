@@ -1,5 +1,5 @@
 ## Interface: 30300
-## Title: GearScore X
+## Title: GearScore X |cff606060- by Sorcher|r
 ## Notes: GearScore, iLvl, and Resilience for mouseover, Inspect, and duel requests.
 ## Author: Sorcher @ Icecrown
 ## Version: 1.0.0
