@@ -89,8 +89,7 @@ local function PrintLoadBanner()
 	if not chat then
 		return
 	end
-	chat:AddMessage("|cff66ccffGearScore X|r|cffffffff loaded.|r")
-	chat:AddMessage("|cff888888- by Sorcher@Icecrown|r")
+	chat:AddMessage("|cff66ccffGearScore X|r|cffffffff loaded.|r |cff808080- by Sorcher|r")
 end
 
 local function loadingScreenVisible()
