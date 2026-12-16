@@ -247,12 +247,11 @@ frame:SetScript("OnEvent", function(self, event, ...)
 			GSX.ScheduleSlotTipCapture("player", 0.15, true)
 			GSX.UpdateCharacterOverlay()
 		elseif InspectFrame and InspectFrame:IsShown() and InspectFrame.unit and UnitIsUnit(unit, InspectFrame.unit) then
-			local guid = UnitGUID(unit)
-			if guid then
-				GSX.InvalidateGuid(guid)
+			-- Links may already be the new items. Rescore when they differ.
+			-- Do not wipe the cache here: a stale snapshot must keep showing until the refresh lands.
+			if GSX.NoteInspectGearMaybeChanged then
+				GSX.NoteInspectGearMaybeChanged(unit)
 			end
-			GSX.ScoreInspectUnit(unit)
-			GSX.UpdateInspectOverlay()
 		end
 	elseif event == "PLAYER_TARGET_CHANGED" then
 		if InspectFrame and InspectFrame:IsShown() then

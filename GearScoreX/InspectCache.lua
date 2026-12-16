@@ -150,6 +150,7 @@ local beginObserve
 local restoreInspectBuffer
 local finishFlightCleanup
 local yieldBufferToInspectUnit
+local inspectSlotTipOpen
 
 local function unitHasGear(unit)
 	if not unit or not UnitExists(unit) then
@@ -313,6 +314,18 @@ local lastInspectScoreAt = 0
 local observePollElapsed = 0
 local pendingInspectTipConfirm = nil -- { unit, guid, at }
 local inspectTipConfirmDone = {} -- [guid] = true for this Inspect open
+-- Last trusted inspect snapshot. Re-NotifyInspect while the window is open, then
+-- repaint / rescore only when this changes (a wiped buffer is not a new snapshot).
+local inspectGearBaseline = nil -- { guid, linkSig, texSig, modelSig }
+local gearRefreshElapsed = 0
+local gearHoverHoldUntil = 0
+local linkSigBuf, texSigBuf, modelSigBuf = {}, {}, {}
+-- Slots that show on the inspect model. Rings / trinkets / neck do not.
+local MODEL_SLOT = {
+	[1] = true, [3] = true, [4] = true, [5] = true, [6] = true,
+	[7] = true, [8] = true, [9] = true, [10] = true, [15] = true,
+	[16] = true, [17] = true, [18] = true, [19] = true,
+}
 
 local function refreshOverlaysForGuid(guid)
 	if GSX.UpdateInspectOverlay then
@@ -428,22 +441,151 @@ local function pollInspectTipConfirm()
 	notifyListeners(guid, entry)
 end
 
+local function wipeSigBuf(buf, n)
+	for i = n + 1, #buf do
+		buf[i] = nil
+	end
+end
+
+-- linkSig scores GearScore / resilience. texSig is every slot icon. modelSig is the 3D appearance.
+-- equipped == 0 means the inspect buffer was cleared and the reply is not in yet.
+local function gearFingerprint(unit)
+	local linkN, texN, modelN, equipped = 0, 0, 0, 0
+	local getTex = rawget(_G, "GetInventoryItemTexture")
+	for slot = 1, 19 do
+		local link = ""
+		if slot <= 18 and slot ~= 4 then
+			link = GetInventoryItemLink(unit, slot) or ""
+			linkN = linkN + 1
+			linkSigBuf[linkN] = link
+		end
+		local tex = ""
+		if type(getTex) == "function" then
+			local ok, t = pcall(getTex, unit, slot)
+			if ok and t and t ~= "" then
+				tex = (type(t) == "string") and t or tostring(t)
+			end
+		end
+		texN = texN + 1
+		texSigBuf[texN] = tex
+		if MODEL_SLOT[slot] then
+			modelN = modelN + 1
+			modelSigBuf[modelN] = tex
+		end
+		if link ~= "" or tex ~= "" then
+			equipped = equipped + 1
+		end
+	end
+	wipeSigBuf(linkSigBuf, linkN)
+	wipeSigBuf(texSigBuf, texN)
+	wipeSigBuf(modelSigBuf, modelN)
+	return table.concat(linkSigBuf, "\31"), table.concat(texSigBuf, "\31"), table.concat(modelSigBuf, "\31"), equipped
+end
+
+-- Returns linksChanged, texChanged, modelChanged, hadBaseline.
+local function gearChangedSinceBaseline(guid, linkSig, texSig, modelSig)
+	local baseline = inspectGearBaseline
+	if not baseline or baseline.guid ~= guid then
+		return true, true, true, false
+	end
+	return baseline.linkSig ~= linkSig, baseline.texSig ~= texSig, baseline.modelSig ~= modelSig, true
+end
+
+local function rememberGearBaseline(guid, linkSig, texSig, modelSig)
+	inspectGearBaseline = {
+		guid = guid,
+		linkSig = linkSig,
+		texSig = texSig,
+		modelSig = modelSig,
+	}
+end
+
+local function inspectGearDiffers(unit, guid)
+	if not trustedGuid(unit, guid) then
+		return false
+	end
+	local linkSig, texSig, modelSig, equipped = gearFingerprint(unit)
+	if equipped <= 0 then
+		return false
+	end
+	local linksChanged, texChanged, modelChanged = gearChangedSinceBaseline(guid, linkSig, texSig, modelSig)
+	return linksChanged or texChanged or modelChanged
+end
+
+-- Same-gear inspect replies must not drop the tip-cache (resilience / real item links).
+-- An empty buffer is the gap after NotifyInspect, not a new snapshot.
+local function inspectReplyKeepsTipLinks(guid)
+	if not isInspectUIOpen() or not InspectFrame.unit or UnitGUID(InspectFrame.unit) ~= guid then
+		return false
+	end
+	local linkSig, _, _, equipped = gearFingerprint(InspectFrame.unit)
+	if equipped <= 0 then
+		return true
+	end
+	local baseline = inspectGearBaseline
+	if not baseline or baseline.guid ~= guid then
+		return false
+	end
+	return baseline.linkSig == linkSig
+end
+
+local function cachedInspectScore(prev)
+	return prev and prev.status == "ready" and isDisplayedScore(prev.gs) and prev.scoredRealItems
+		and prev.scoringRevision == GSX.SCORING_REVISION
+end
+
+local function applyInspectGearVisuals(hadBaseline, linksChanged, texChanged, modelChanged)
+	if not hadBaseline or not (linksChanged or texChanged) then
+		return
+	end
+	if GSX.RefreshInspectPaperDoll then
+		GSX.RefreshInspectPaperDoll(modelChanged)
+	end
+end
+
 -- Score via GetSlotScoreLink (tip-cache / non-mog ID+link). No immediate SetInventoryItem.
+-- Unchanged gear keeps the cached GearScore and resilience (no second full scan).
 local function scoreInspectFromSafeLinks(unit, guid, prev)
 	if GSX.PrepareSlotScoreApis then
 		GSX.PrepareSlotScoreApis()
 	end
-	local prevGs = prev and prev.status == "ready" and isDisplayedScore(prev.gs) and prev.gs or nil
-	local prevIlvl = prev and prev.status == "ready" and isDisplayedScore(prev.gs) and prev.ilvl or nil
-	local name = UnitName(unit) or (prev and prev.name)
-	local newGs, newIlvl = GSX.GetScore(name, unit)
-	local entry
-	-- Equal non-zero sums: keep the cached entry. A 0 sum is not a publishable score.
-	if prevGs ~= nil and isDisplayedScore(newGs)
-		and newGs == prevGs and (newIlvl or 0) == (prevIlvl or 0) then
-		entry = prev
-	else
-		entry = scoreUnitToCache(unit, guid)
+	if not trustedGuid(unit, guid) then
+		return prev or cache[guid]
+	end
+	local linkSig, texSig, modelSig, equipped = gearFingerprint(unit)
+	-- NotifyInspect clears links until the reply. Keep the previous score and icons.
+	if equipped <= 0 then
+		return prev or cache[guid]
+	end
+	local linksChanged, texChanged, modelChanged, hadBaseline = gearChangedSinceBaseline(guid, linkSig, texSig, modelSig)
+	if not linksChanged and not texChanged and not modelChanged and cachedInspectScore(prev) then
+		-- Reply landed while a slot tip is open: put that tip back (the request clears it).
+		-- Icons are unchanged, so the model is left alone.
+		if inspectSlotTipOpen and inspectSlotTipOpen() and GSX.RefreshInspectPaperDoll then
+			GSX.RefreshInspectPaperDoll(false)
+		end
+		return prev
+	end
+	applyInspectGearVisuals(hadBaseline, linksChanged, texChanged, modelChanged)
+	-- Icons / appearance only (enchant-free transmog). GearScore and resilience still match.
+	if not linksChanged and cachedInspectScore(prev) then
+		rememberGearBaseline(guid, linkSig, texSig, modelSig)
+		refreshOverlaysForGuid(guid)
+		return prev
+	end
+	-- New items: drop remembered links so the old tip cannot outrank the new inventory link.
+	if linksChanged and GSX.ClearSlotTipLinks then
+		GSX.ClearSlotTipLinks(guid)
+	end
+	inspectTipConfirmDone[guid] = nil
+	if pendingInspectTipConfirm and pendingInspectTipConfirm.guid == guid then
+		pendingInspectTipConfirm = nil
+	end
+	local scoredAt = now()
+	local entry = scoreUnitToCache(unit, guid)
+	-- A rejected 0 keeps the previous entry object. Only trust a score written on this pass.
+	if cachedInspectScore(entry) and entry.time and entry.time >= scoredAt then
+		rememberGearBaseline(guid, linkSig, texSig, modelSig)
 	end
 	refreshOverlaysForGuid(guid)
 	scheduleInspectTipConfirm(unit, guid)
@@ -476,8 +618,9 @@ function GSX.ScoreInspectUnit(unit)
 	end
 
 	-- Debounce only after coverage is settled (do not block the link-wait poll).
+	-- A real gear change in that window still scores.
 	local t = now()
-	if lastInspectScoreGuid == guid and (t - lastInspectScoreAt) < 0.08 then
+	if lastInspectScoreGuid == guid and (t - lastInspectScoreAt) < 0.08 and not inspectGearDiffers(unit, guid) then
 		return cache[guid]
 	end
 	lastInspectScoreGuid = guid
@@ -1681,6 +1824,81 @@ local function enqueueNearby()
 	-- Group members already covered by enqueueGroup in the same tick.
 end
 
+inspectSlotTipOpen = function()
+	if not GameTooltip or not GameTooltip:IsShown() or not GameTooltip.GetOwner then
+		return false
+	end
+	local owner = GameTooltip:GetOwner()
+	if not owner or not owner.GetName then
+		return false
+	end
+	local name = owner:GetName()
+	if type(name) ~= "string" then
+		return false
+	end
+	-- InspectHeadSlot, InspectMainHandSlot, ...
+	return string.sub(name, 1, 7) == "Inspect" and string.find(name, "Slot", 1, true) ~= nil
+end
+
+-- While Inspect is open, ask for a fresh snapshot about once a second.
+-- Slot icons stay as they are until the reply; hovering a slot waits so the tip is not wiped.
+local function watchInspectGear(elapsed)
+	if not isInspectUIOpen() then
+		gearRefreshElapsed = 0
+		gearHoverHoldUntil = 0
+		return
+	end
+	if observe or inFlight or pendingInspectRestore then
+		return
+	end
+	local unit = InspectFrame.unit
+	if not unit or not UnitExists(unit) or not UnitIsPlayer(unit) or UnitIsUnit(unit, "player") then
+		return
+	end
+	if GSX.IsEnemyOrOppositeFaction(unit) then
+		return
+	end
+	if inspectSlotTipOpen() then
+		gearHoverHoldUntil = now() + 0.4
+		return
+	end
+	if now() < gearHoverHoldUntil then
+		return
+	end
+	gearRefreshElapsed = gearRefreshElapsed + (elapsed or 0)
+	local interval = GSX.REINSPECT_INTERVAL or 1
+	if gearRefreshElapsed < interval then
+		return
+	end
+	local t = now()
+	if not notifyReplied and (t - notifyAt) < (GSX.INSPECT_REPLY_TIMEOUT or 2) then
+		return
+	end
+	if not canInspectUnit(unit) then
+		gearRefreshElapsed = 0
+		return
+	end
+	gearRefreshElapsed = 0
+	callNotifyInspect(unit)
+end
+
+-- UNIT_INVENTORY_CHANGED for the open inspect unit. Apply immediately when the
+-- client already has new links; otherwise the timed re-inspect picks it up.
+function GSX.NoteInspectGearMaybeChanged(unit)
+	if not isInspectUIOpen() or not unit or not UnitExists(unit) or UnitIsUnit(unit, "player") then
+		return
+	end
+	if not InspectFrame.unit or not UnitIsUnit(unit, InspectFrame.unit) then
+		return
+	end
+	local guid = UnitGUID(unit)
+	if not guid or not inspectGearDiffers(unit, guid) then
+		return
+	end
+	lastInspectScoreGuid = nil
+	GSX.ScoreInspectUnit(unit)
+end
+
 function GSX.OnCacheUpdate(elapsed)
 	if GSX.IsRuntimeReady and not GSX.IsRuntimeReady() then
 		return
@@ -1727,6 +1945,7 @@ function GSX.OnCacheUpdate(elapsed)
 	if GSX.WatchInspectUnit then
 		GSX.WatchInspectUnit(elapsed)
 	end
+	watchInspectGear(elapsed)
 
 	nearbyElapsed = nearbyElapsed + elapsed
 	if nearbyElapsed >= GSX.NEARBY_RESCAN then
@@ -1753,7 +1972,8 @@ function GSX.OnInspectTalentReady()
 	lastInspectScoreGuid = nil
 	tipCaptureGuid = nil
 	-- Drop tip links captured from visible (transmog) items before the reply.
-	if GSX.ClearSlotTipLinks then
+	-- A repeat inspect of the same gear keeps them so resilience is not recalculated from a thinner link.
+	if GSX.ClearSlotTipLinks and not inspectReplyKeepsTipLinks(dataGuid) then
 		GSX.ClearSlotTipLinks(dataGuid)
 	end
 	return dataGuid

@@ -124,6 +124,90 @@ function GSX.UpdateInspectOverlay()
 	end
 end
 
+local INSPECT_SLOT_BUTTONS = {
+	"InspectHeadSlot",
+	"InspectNeckSlot",
+	"InspectShoulderSlot",
+	"InspectShirtSlot",
+	"InspectChestSlot",
+	"InspectWaistSlot",
+	"InspectLegsSlot",
+	"InspectFeetSlot",
+	"InspectWristSlot",
+	"InspectHandsSlot",
+	"InspectFinger0Slot",
+	"InspectFinger1Slot",
+	"InspectTrinket0Slot",
+	"InspectTrinket1Slot",
+	"InspectBackSlot",
+	"InspectMainHandSlot",
+	"InspectSecondaryHandSlot",
+	"InspectRangedSlot",
+	"InspectTabardSlot",
+}
+
+-- Repaint Blizzard's inspect slots from the current inspect buffer.
+-- refreshModel resets the 3D model (weapon / armor appearance).
+-- No-op when the buffer has no icons, so a NotifyInspect gap cannot blank the paper doll.
+function GSX.RefreshInspectPaperDoll(refreshModel)
+	if not InspectFrame or not InspectFrame:IsShown() then
+		return
+	end
+	local unit = InspectFrame.unit
+	if not unit or not UnitExists(unit) then
+		return
+	end
+	local getTex = rawget(_G, "GetInventoryItemTexture")
+	if type(getTex) ~= "function" then
+		return
+	end
+	local textured = 0
+	for i = 1, #INSPECT_SLOT_BUTTONS do
+		local button = rawget(_G, INSPECT_SLOT_BUTTONS[i])
+		if button and button.GetID then
+			local slot = button:GetID()
+			local ok, tex = pcall(getTex, unit, slot)
+			if ok and tex then
+				textured = textured + 1
+			end
+		end
+	end
+	if textured <= 0 then
+		return
+	end
+	local update = rawget(_G, "InspectPaperDollItemSlotButton_Update")
+	for i = 1, #INSPECT_SLOT_BUTTONS do
+		local button = rawget(_G, INSPECT_SLOT_BUTTONS[i])
+		if button then
+			if type(update) == "function" then
+				pcall(update, button)
+			elseif button.GetID and type(rawget(_G, "SetItemButtonTexture")) == "function" then
+				local slot = button:GetID()
+				local ok, tex = pcall(getTex, unit, slot)
+				if not ok then
+					tex = nil
+				end
+				if tex then
+					SetItemButtonTexture(button, tex)
+					button.hasItem = 1
+				else
+					SetItemButtonTexture(button, button.backgroundTextureName)
+					button.hasItem = nil
+				end
+				if GameTooltip and GameTooltip:IsShown() and GameTooltip.IsOwned and GameTooltip:IsOwned(button) then
+					GameTooltip:SetInventoryItem(unit, slot)
+				end
+			end
+		end
+	end
+	if refreshModel then
+		local model = rawget(_G, "InspectModelFrame")
+		if model and type(model.SetUnit) == "function" then
+			pcall(model.SetUnit, model, unit)
+		end
+	end
+end
+
 -- Blizzard NotifyInspect / InspectUnit / Watch while Inspect UI is up.
 function GSX.OnInspectUnitChanged(unit)
 	if not InspectFrame or not InspectFrame:IsShown() then
