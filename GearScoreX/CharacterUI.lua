@@ -146,10 +146,19 @@ local INSPECT_SLOT_BUTTONS = {
 	"InspectTabardSlot",
 }
 
+local refreshingPaperDoll = false
+
+function GSX.IsRefreshingInspectPaperDoll()
+	return refreshingPaperDoll
+end
+
 -- Repaint Blizzard's inspect slots from the current inspect buffer.
 -- refreshModel resets the 3D model (weapon / armor appearance).
 -- No-op when the buffer has no icons, so a NotifyInspect gap cannot blank the paper doll.
 function GSX.RefreshInspectPaperDoll(refreshModel)
+	if refreshingPaperDoll then
+		return
+	end
 	if not InspectFrame or not InspectFrame:IsShown() then
 		return
 	end
@@ -175,6 +184,7 @@ function GSX.RefreshInspectPaperDoll(refreshModel)
 	if textured <= 0 then
 		return
 	end
+	refreshingPaperDoll = true
 	local update = rawget(_G, "InspectPaperDollItemSlotButton_Update")
 	for i = 1, #INSPECT_SLOT_BUTTONS do
 		local button = rawget(_G, INSPECT_SLOT_BUTTONS[i])
@@ -206,6 +216,7 @@ function GSX.RefreshInspectPaperDoll(refreshModel)
 			pcall(model.SetUnit, model, unit)
 		end
 	end
+	refreshingPaperDoll = false
 end
 
 -- Blizzard NotifyInspect / InspectUnit / Watch while Inspect UI is up.
@@ -317,6 +328,11 @@ function GSX.InitCharacterUI()
 	if GameTooltip and GameTooltip.SetInventoryItem then
 		hooksecurefunc(GameTooltip, "SetInventoryItem", function(self, unit, slot)
 			if GSX.IsRuntimeReady and not GSX.IsRuntimeReady() then
+				return
+			end
+			-- Slot repaint calls SetInventoryItem for the owned tip. Scoring from
+			-- that hook calls the repaint again and locks the client.
+			if GSX.IsRefreshingInspectPaperDoll and GSX.IsRefreshingInspectPaperDoll() then
 				return
 			end
 			local _, link = self:GetItem()

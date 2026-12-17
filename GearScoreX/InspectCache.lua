@@ -594,7 +594,8 @@ end
 
 -- Inspect open / unit swap: never SetInventoryItem (keeps Blizzard slot tips usable).
 -- Wait until equipped slots have inv links, then publish; tip confirm upgrades real GS once.
-function GSX.ScoreInspectUnit(unit)
+local scoreInspectBusy = false
+local function scoreInspectUnitNow(unit)
 	if GSX.IsRuntimeReady and not GSX.IsRuntimeReady() then
 		return nil
 	end
@@ -618,9 +619,10 @@ function GSX.ScoreInspectUnit(unit)
 	end
 
 	-- Debounce only after coverage is settled (do not block the link-wait poll).
-	-- A real gear change in that window still scores.
+	-- Must stay unconditional: a failed score never stores a baseline, so a
+	-- "gear changed" bypass here calls this function again until the client locks.
 	local t = now()
-	if lastInspectScoreGuid == guid and (t - lastInspectScoreAt) < 0.08 and not inspectGearDiffers(unit, guid) then
+	if lastInspectScoreGuid == guid and (t - lastInspectScoreAt) < 0.08 then
 		return cache[guid]
 	end
 	lastInspectScoreGuid = guid
@@ -628,6 +630,22 @@ function GSX.ScoreInspectUnit(unit)
 
 	observe = nil
 	return scoreInspectFromSafeLinks(unit, guid, prev)
+end
+
+function GSX.ScoreInspectUnit(unit)
+	-- UpdateInspectOverlay -> RefreshFromInspectUI calls back in while a score is
+	-- still on the stack. A second entry that also fails to publish never returns.
+	if scoreInspectBusy then
+		local guid = unit and UnitGUID(unit)
+		return guid and cache[guid] or nil
+	end
+	scoreInspectBusy = true
+	local ok, result = pcall(scoreInspectUnitNow, unit)
+	scoreInspectBusy = false
+	if not ok then
+		error(result, 0)
+	end
+	return result
 end
 
 local function pollPendingSlotCapture()
