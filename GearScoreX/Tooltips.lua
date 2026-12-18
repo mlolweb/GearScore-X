@@ -181,24 +181,6 @@ local function clearTooltipPasses(guid)
 	end
 end
 
--- Hover publishes the score on the tooltip. The inspect window is not required.
--- The first interval pass is skipped; its GearScore is often still the transmog value.
-local function shareTooltipScore(tooltip, entry)
-	if not GSX.BroadcastScore or not entry or entry.origin == "channel" or entry.status ~= "ready" then
-		return
-	end
-	local unit = nil
-	if tooltip and tooltip.GetUnit then
-		local _, tipUnit = tooltip:GetUnit()
-		unit = tipUnit
-	end
-	local guid = (unit and UnitExists(unit) and UnitGUID(unit)) or tooltipUnitGuid
-	if not guid or (GSX.TooltipScoreConfirmed and not GSX.TooltipScoreConfirmed(guid)) then
-		return
-	end
-	GSX.BroadcastScore(guid, entry)
-end
-
 local function applyUnitScoreLine(tooltip, entry, status)
 	local leftText, rightText
 	local r, g, b = gray()
@@ -236,7 +218,6 @@ local function applyUnitScoreLine(tooltip, entry, status)
 		local val = "|cff" .. rgbHex(r, g, b)
 		leftText = LABEL_COL .. "GearScore:" .. LABEL_END .. " " .. val .. gs .. LABEL_END
 		rightText = val .. "(iLevel: " .. ilvl .. ")" .. LABEL_END
-		shareTooltipScore(tooltip, entry)
 	elseif unscoreable or (entry and entry.reason == "faction") then
 		-- Enemy / opposite faction: gray N/A (not OOR).
 		leftText = LABEL_COL .. "GearScore:" .. LABEL_END .. " " .. VALUE_GRAY .. "N/A" .. LABEL_END

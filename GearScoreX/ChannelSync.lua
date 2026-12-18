@@ -10,15 +10,22 @@ local CHANNEL_NAME = "GSXv1"
 local PREFIX = "GSX1"
 local CMD_UPDATE = "UPD"
 local SEND_GAP = 0.5
-local SAME_GAP = 15
 local JOIN_RETRY = 1.5
 local HIDE_AGAIN = 5
 local ZONE_POLL = 1
 local FUTURE_SKEW = 30
-local QUEUE_CAP = 24
 local DUMP_CAP = 8
 local MAX_PACKET = 220
 local REPLY_WAIT = 8
+-- Full cache replies per request. A line with fewer than MIN_SUBSTANTIAL scores does not count.
+local ANSWER_CAP = 3
+local MIN_SUBSTANTIAL = 3
+local WAVE_TTL = 8
+-- One packed local-cache line every PULSE_INTERVAL (not per mouseover/inspect).
+local PULSE_INTERVAL = 15
+-- Soft-delay the pulse if this many of our chat lines left in the last CHAT_BUSY_WINDOW.
+local CHAT_BUSY_WINDOW = 4
+local CHAT_BUSY_COUNT = 2
 local MAX_GS = 100000
 local MAX_ILVL = 400
 local MAX_RES = 20000
@@ -44,13 +51,21 @@ local joinElapsed = 0
 local hideElapsed = 0
 local zoneElapsed = 0
 local lastSendAt = 0
-local sendOrder = {}
-local pending = {}
-local lastSent = {}
 local rawQueue = {}
-local preferRaw = false
 local replyAt = nil
 local lastReplyAt = 0
+local waveUntil = 0
+local substantialHeard = 0
+local sentSubstantial = 0
+local seenWave = {}
+local lastNotedKey = nil
+local lastNotedAt = 0
+local dumpRows = {}
+local dumpHeader = nil
+local dumpMode = nil -- "pulse" or "reply"
+local lastPulseAt = 0
+local recentChats = {}
+local chatHookInstalled = false
 
 local GetTime = GetTime
 local UnitName = UnitName
@@ -326,41 +341,6 @@ local function parseUpdate(msg)
 	}
 end
 
-local function buildPayload(guid, item)
-	if not zoneRaw or not item then
-		return nil
-	end
-	if type(guid) ~= "string" or string_find(guid, "|", 1, true) then
-		return nil
-	end
-	local name = item.name
-	if type(name) ~= "string" or name == "" or name == "?" or string_find(name, "|", 1, true) then
-		return nil
-	end
-	local stamp = item.unix or unixNow()
-	if type(stamp) ~= "number" then
-		return nil
-	end
-	-- '#' not '|': WoW chat treats | as a color code and drops the message.
-	local payload = string_format(
-		"%s#%s#%s#%s#%s#%d#%d#%d#%d#%d",
-		PREFIX,
-		CMD_UPDATE,
-		zoneRaw,
-		name,
-		guid,
-		item.gs,
-		item.ilvl,
-		item.res,
-		GSX.SCORING_REVISION,
-		math_floor(stamp)
-	)
-	if #payload > 240 then
-		return nil
-	end
-	return payload
-end
-
 local function enqueueRaw(payload, front)
 	if type(payload) ~= "string" or payload == "" or #payload > MAX_PACKET then
 		return
@@ -406,61 +386,260 @@ local function hexOfGuid(guid)
 	return hex
 end
 
-local function sendZoneDump()
+local function clearDump()
+	for i = #dumpRows, 1, -1 do
+		dumpRows[i] = nil
+	end
+	dumpHeader = nil
+	dumpMode = nil
+end
+
+local function noteOutgoingChat()
+	local t = GetTime()
+	recentChats[#recentChats + 1] = t
+	local i = 1
+	while i <= #recentChats do
+		if t - recentChats[i] > CHAT_BUSY_WINDOW then
+			tremove(recentChats, i)
+		else
+			i = i + 1
+		end
+	end
+end
+
+local function isChatBusy()
+	local t = GetTime()
+	local n = 0
+	local i = 1
+	while i <= #recentChats do
+		if t - recentChats[i] > CHAT_BUSY_WINDOW then
+			tremove(recentChats, i)
+		else
+			n = n + 1
+			i = i + 1
+		end
+	end
+	return n >= CHAT_BUSY_COUNT
+end
+
+local function installChatHook()
+	if chatHookInstalled or type(hooksecurefunc) ~= "function" then
+		return
+	end
+	chatHookInstalled = true
+	-- Only player chat types affect the soft gate; CHANNEL is the addon pulse/reply path.
+	hooksecurefunc("SendChatMessage", function(msg, chatType)
+		if running and chatType and chatType ~= "CHANNEL" then
+			noteOutgoingChat()
+		end
+	end)
+end
+
+local function sendSlotFree()
+	if not channelId then
+		return false
+	end
+	if replyAt then
+		return false
+	end
+	if dumpHeader and #dumpRows > 0 then
+		return false
+	end
+	if #rawQueue > 0 then
+		return false
+	end
+	if (GetTime() - lastSendAt) < SEND_GAP then
+		return false
+	end
+	return true
+end
+
+local function resetWave(now)
+	substantialHeard = 0
+	sentSubstantial = 0
+	for hex in pairs(seenWave) do
+		seenWave[hex] = nil
+	end
+	waveUntil = now + WAVE_TTL
+end
+
+local function beginWave()
+	local now = GetTime()
+	if now > waveUntil then
+		resetWave(now)
+	end
+end
+
+local function markSeenBody(body)
+	local count = 0
+	if type(body) ~= "string" then
+		return 0
+	end
+	for rec in string_gmatch(body, "[^;]+") do
+		local hex = string_match(rec, "^%a+:%d+:%d+:%d+:%d+:([0-9A-Fa-f]+)$")
+		if hex then
+			seenWave[string_lower(hex)] = true
+			count = count + 1
+		end
+	end
+	return count
+end
+
+-- Full answers share the cap. A line with only one or two scores does not.
+local function noteHeardBatch(sender, body)
+	if type(body) ~= "string" or body == "" then
+		return
+	end
+	local key = (sender or "") .. "\0" .. body
+	local now = GetTime()
+	if key == lastNotedKey and (now - lastNotedAt) < 2 then
+		return
+	end
+	lastNotedKey = key
+	lastNotedAt = now
+	if now > waveUntil then
+		resetWave(now)
+	end
+	local count = markSeenBody(body)
+	if count >= MIN_SUBSTANTIAL then
+		substantialHeard = substantialHeard + 1
+	end
+end
+
+local function noteSentBatch(body, substantial)
+	markSeenBody(body)
+	if substantial then
+		substantialHeard = substantialHeard + 1
+		sentSubstantial = sentSubstantial + 1
+	end
+end
+
+-- mode "pulse": one packed line of local scores (periodic share).
+-- mode "reply": answer a zone Q (answer cap + skip ids already heard this wave).
+local function sendZoneDump(mode)
+	clearDump()
 	if not zoneRaw or not zoneKey or not GSX.CollectZoneScores or not unixNow() then
 		return
 	end
-	local rows = GSX.CollectZoneScores(zoneKey)
+	mode = mode or "reply"
+	local rows = GSX.CollectZoneScores(zoneKey, true)
 	if not rows or #rows == 0 then
 		return
 	end
+	-- Most recently stored score first, so a cut line still keeps the newest.
 	table.sort(rows, function(a, b)
+		local as = a.seen or 0
+		local bs = b.seen or 0
+		if as ~= bs then
+			return as > bs
+		end
 		return (a.unix or 0) > (b.unix or 0)
 	end)
 	local base = math_floor(unixNow())
-	local header = string_format("%s#B#%s#%d#%d#", PREFIX, zoneRaw, GSX.SCORING_REVISION, base)
 	local ttl = GSX.CACHE_TTL or 300
-	local parts = {}
-	local size = #header
-	local messages = 0
-	local function flush()
-		if #parts == 0 or messages >= DUMP_CAP then
-			for i = #parts, 1, -1 do
-				parts[i] = nil
-			end
-			size = #header
-			return
-		end
-		messages = messages + 1
-		enqueueRaw(header .. table.concat(parts, ";"))
-		for i = #parts, 1, -1 do
-			parts[i] = nil
-		end
-		size = #header
-	end
+	dumpHeader = string_format("%s#B#%s#%d#%d#", PREFIX, zoneRaw, GSX.SCORING_REVISION, base)
+	dumpMode = mode
 	for i = 1, #rows do
 		local row = rows[i]
 		local hex = hexOfGuid(row.guid)
 		local age = base - math_floor(row.unix or base)
-		if age < 0 and age >= -FUTURE_SKEW then
+		if age < 0 then
 			age = 0
+		elseif age > ttl then
+			age = ttl
 		end
-		if hex and age >= 0 and age <= ttl and string_match(row.name, "^%a+$") and #row.name <= MAX_NAME then
-			local rec = string_format("%s:%d:%d:%d:%d:%s", row.name, row.gs, row.ilvl, row.res, age, hex)
-			local add = #rec
-			if #parts > 0 then
-				add = add + 1
-			end
-			if size + add > MAX_PACKET then
-				flush()
-			end
-			if #header + #rec <= MAX_PACKET then
-				parts[#parts + 1] = rec
-				size = #header + #table.concat(parts, ";")
+		if hex and string_match(row.name, "^%a+$") and #row.name <= MAX_NAME then
+			hex = string_lower(hex)
+			if mode == "pulse" or not seenWave[hex] then
+				dumpRows[#dumpRows + 1] = {
+					hex = hex,
+					rec = string_format("%s:%d:%d:%d:%d:%s", row.name, row.gs, row.ilvl, row.res, age, hex),
+				}
 			end
 		end
 	end
-	flush()
+	if #dumpRows == 0 then
+		clearDump()
+	end
+end
+
+-- One packed line. Pulse always ends after one line. Reply stops when the request has enough full answers.
+local function takeDumpMessage()
+	local mode = dumpMode
+	if mode == "reply" then
+		local i = 1
+		while dumpHeader and i <= #dumpRows do
+			if seenWave[dumpRows[i].hex] then
+				tremove(dumpRows, i)
+			else
+				i = i + 1
+			end
+		end
+	end
+	if not dumpHeader or #dumpRows == 0 then
+		clearDump()
+		return nil
+	end
+	local slots = ANSWER_CAP - substantialHeard
+	local maxParts = 100
+	if mode == "pulse" then
+		maxParts = 100
+	elseif slots <= 0 then
+		if sentSubstantial > 0 then
+			clearDump()
+			return nil
+		end
+		maxParts = MIN_SUBSTANTIAL - 1
+	end
+	local parts = {}
+	local size = #dumpHeader
+	local used = {}
+	for n = 1, #dumpRows do
+		if #parts >= maxParts then
+			break
+		end
+		local rec = dumpRows[n].rec
+		local add = #rec
+		if #parts > 0 then
+			add = add + 1
+		end
+		if size + add > MAX_PACKET then
+			break
+		end
+		parts[#parts + 1] = rec
+		used[#used + 1] = n
+		size = size + add
+	end
+	if #parts == 0 then
+		clearDump()
+		return nil
+	end
+	for n = #used, 1, -1 do
+		tremove(dumpRows, used[n])
+	end
+	local header = dumpHeader
+	local body = table.concat(parts, ";")
+	local substantial = #parts >= MIN_SUBSTANTIAL
+	if mode == "pulse" then
+		clearDump()
+	elseif slots <= 0 or not substantial then
+		clearDump()
+	elseif #dumpRows == 0 then
+		dumpHeader = nil
+		dumpMode = nil
+	end
+	return header .. body, substantial, body, mode
+end
+
+local function replyDelay()
+	local name = UnitName("player")
+	local hash = 0
+	if type(name) == "string" then
+		for i = 1, #name do
+			hash = hash + string.byte(name, i)
+		end
+	end
+	return 0.35 + (hash % 8) * 0.15
 end
 
 local function scheduleZoneReply()
@@ -468,23 +647,35 @@ local function scheduleZoneReply()
 	if replyAt or (t - lastReplyAt) < REPLY_WAIT then
 		return
 	end
-	replyAt = t + 0.35 + (math.random() * 1.1)
+	-- Zone request wins over a pending pulse dump.
+	if dumpMode == "pulse" then
+		clearDump()
+	end
+	beginWave()
+	replyAt = t + replyDelay()
 end
 
-local function rememberPending(guid, item)
-	if pending[guid] then
-		pending[guid] = item
+local function tryPulse()
+	local now = GetTime()
+	if (now - lastPulseAt) < PULSE_INTERVAL then
 		return
 	end
-	while #sendOrder >= QUEUE_CAP do
-		local dropped = tremove(sendOrder, 1)
-		pending[dropped] = nil
+	if not sendSlotFree() then
+		return
 	end
-	pending[guid] = item
-	tinsert(sendOrder, guid)
+	if isChatBusy() then
+		return
+	end
+	refreshZone()
+	sendZoneDump("pulse")
+	-- If there was nothing local to share, avoid retrying every frame.
+	if not dumpHeader then
+		lastPulseAt = now
+	end
+	-- lastPulseAt is also stamped when a pulse line actually sends (pumpSend).
 end
 
-local function sendPayload(payload, guid, item)
+local function sendPayload(payload)
 	if not payload or type(SendChatMessage) ~= "function" then
 		return false
 	end
@@ -494,9 +685,6 @@ local function sendPayload(payload, guid, item)
 	end
 	SendChatMessage(payload, "CHANNEL", lang, channelId)
 	lastSendAt = GetTime()
-	if guid and item then
-		lastSent[guid] = { gs = item.gs, ilvl = item.ilvl, res = item.res, at = lastSendAt }
-	end
 	return true
 end
 
@@ -504,70 +692,34 @@ local function pumpSend()
 	if not running or not channelId then
 		return
 	end
-	if #sendOrder == 0 and #rawQueue == 0 then
+	local haveDump = dumpHeader ~= nil and #dumpRows > 0
+	if #rawQueue == 0 and not haveDump then
 		return
 	end
 	local now = GetTime()
 	if (now - lastSendAt) < SEND_GAP then
 		return
 	end
-	local useRaw = (#rawQueue > 0) and (preferRaw or #sendOrder == 0)
-	preferRaw = not useRaw
-	if useRaw then
-		local payload = tremove(rawQueue, 1)
+	if #rawQueue > 0 then
+		sendPayload(tremove(rawQueue, 1))
+		return
+	end
+	local payload, substantial, body, mode = takeDumpMessage()
+	if payload then
 		sendPayload(payload)
-		return
+		if mode == "pulse" then
+			lastPulseAt = GetTime()
+		elseif mode == "reply" then
+			noteSentBatch(body, substantial)
+		end
 	end
-	local guid = tremove(sendOrder, 1)
-	local item = pending[guid]
-	pending[guid] = nil
-	if not item then
-		return
-	end
-	if not zoneRaw then
-		refreshZone()
-	end
-	if not zoneRaw then
-		pending[guid] = item
-		tinsert(sendOrder, 1, guid)
-		lastSendAt = now
-		return
-	end
-	sendPayload(buildPayload(guid, item), guid, item)
 end
 
-function GSX.BroadcastScore(guid, entry)
-	if not running or type(guid) ~= "string" or guid == "" or not entry then
-		return
-	end
-	if entry.origin == "channel" or entry.status ~= "ready" or not entry.scoredRealItems then
-		return
-	end
-	if entry.scoringRevision ~= GSX.SCORING_REVISION then
-		return
-	end
-	if not GSX.IsDisplayedScore or not GSX.IsDisplayedScore(entry.gs) then
-		return
-	end
-	local gs = math_floor(entry.gs)
-	local ilvl = math_floor(entry.ilvl or 0)
-	local res = math_floor(entry.resilience or 0)
-	local prev = lastSent[guid]
-	local now = GetTime()
-	if prev and prev.gs == gs and prev.ilvl == ilvl and prev.res == res and (now - (prev.at or 0)) < SAME_GAP then
-		return
-	end
-	refreshZone()
-	rememberPending(guid, {
-		name = entry.name,
-		gs = gs,
-		ilvl = ilvl,
-		res = res,
-		unix = entry.unix or unixNow(),
-	})
+-- Kept for callers / tests. Live publishing is the 15s pulse + zone Q reply only.
+function GSX.BroadcastScore()
 end
 
-local function handleBatch(msg)
+local function handleBatch(msg, sender)
 	if not GSX.MergeRemoteScore or not zoneKey then
 		return false
 	end
@@ -581,6 +733,7 @@ local function handleBatch(msg)
 	if not rev or not base or rev ~= GSX.SCORING_REVISION or not acceptableStamp(base) then
 		return false
 	end
+	noteHeardBatch(sender, body)
 	local ttl = GSX.CACHE_TTL or 300
 	local changed = false
 	for rec in string_gmatch(body, "[^;]+") do
@@ -620,7 +773,7 @@ function GSX.HandleChannelMessage(msg, sender, channelString, channelName)
 	refreshZone()
 	local cmd = string_match(msg, "^" .. PREFIX .. "|([^|]*)")
 	if cmd == "B" then
-		return handleBatch(msg)
+		return handleBatch(msg, sender)
 	end
 	if cmd == "Q" then
 		return handleRequest(msg)
@@ -693,10 +846,19 @@ local function onUpdate(self, elapsed)
 		syncZone(true)
 	end
 	if replyAt and GetTime() >= replyAt then
-		replyAt = nil
-		lastReplyAt = GetTime()
-		sendZoneDump()
+		-- Wait until the send path is free; zone Q may interrupt a pending pulse.
+		if #rawQueue > 0 or (GetTime() - lastSendAt) < SEND_GAP then
+			replyAt = GetTime() + 0.05
+		else
+			replyAt = nil
+			lastReplyAt = GetTime()
+			if dumpMode == "pulse" then
+				clearDump()
+			end
+			sendZoneDump("reply")
+		end
 	end
+	tryPulse()
 	pumpSend()
 end
 
@@ -709,7 +871,9 @@ function GSX.StartChannelSync()
 	end
 	running = true
 	installFilter()
+	installChatHook()
 	refreshZone()
+	lastPulseAt = GetTime()
 	if zoneKey then
 		requestZoneCache()
 	end
@@ -726,14 +890,18 @@ function GSX.StopChannelSync()
 		return
 	end
 	running = false
-	for i = #sendOrder, 1, -1 do
-		sendOrder[i] = nil
-	end
-	for guid in pairs(pending) do
-		pending[guid] = nil
-	end
 	for i = #rawQueue, 1, -1 do
 		rawQueue[i] = nil
+	end
+	clearDump()
+	waveUntil = 0
+	substantialHeard = 0
+	sentSubstantial = 0
+	for hex in pairs(seenWave) do
+		seenWave[hex] = nil
+	end
+	for i = #recentChats, 1, -1 do
+		recentChats[i] = nil
 	end
 	replyAt = nil
 	if channelId and LeaveChannelByName then

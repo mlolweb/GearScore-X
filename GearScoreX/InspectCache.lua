@@ -1001,8 +1001,9 @@ function GSX.MergeRemoteScore(guid, name, gs, ilvl, resilience, unixTime, zoneKe
 	return true
 end
 
--- Fresh ready scores tagged with this zone. Used to answer one packed zone reply.
-function GSX.CollectZoneScores(zoneKey)
+-- Fresh ready scores tagged with this zone. Used for the 15s pulse and zone replies.
+-- localOnly: only scores this client measured (never rebroadcast channel rows).
+function GSX.CollectZoneScores(zoneKey, localOnly)
 	if type(zoneKey) ~= "string" or zoneKey == "" then
 		return nil
 	end
@@ -1016,7 +1017,8 @@ function GSX.CollectZoneScores(zoneKey)
 			and entry.scoringRevision == GSX.SCORING_REVISION
 			and type(entry.name) == "string" and entry.name ~= "?"
 			and type(guid) == "string" and string.match(guid, "^0x[0-9A-Fa-f]+$")
-			and (t - (entry.time or 0)) < ttl then
+			and (t - (entry.time or 0)) < ttl
+			and (not localOnly or entry.origin == "local") then
 			list[#list + 1] = {
 				guid = guid,
 				name = entry.name,
@@ -1024,6 +1026,7 @@ function GSX.CollectZoneScores(zoneKey)
 				ilvl = math.floor(entry.ilvl or 0),
 				res = math.floor(entry.resilience or 0),
 				unix = unix,
+				seen = entry.time or 0,
 			}
 		end
 	end
@@ -1103,10 +1106,7 @@ scoreUnitToCache = function(unit, guid)
 	end
 	entry.unix = stamp
 	notifyListeners(guid, entry)
-	-- Mouseover waits until the tip interval has scored this unit twice.
-	if GSX.BroadcastScore and (not GSX.TooltipScoreConfirmed or GSX.TooltipScoreConfirmed(guid)) then
-		GSX.BroadcastScore(guid, entry)
-	end
+	-- Live scores are published by the 15s packed pulse / zone reply, not per inspect.
 	return entry
 end
 
