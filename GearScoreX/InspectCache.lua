@@ -1001,8 +1001,22 @@ function GSX.MergeRemoteScore(guid, name, gs, ilvl, resilience, unixTime, zoneKe
 	return true
 end
 
+-- Local scores written before the zone key existed get this zone once it is known.
+-- A row that already has a zone is left alone.
+function GSX.TagUntaggedLocalScores(zoneKey)
+	if type(zoneKey) ~= "string" or zoneKey == "" then
+		return
+	end
+	for _, entry in pairs(cache) do
+		if entry and entry.origin == "local" and (type(entry.zone) ~= "string" or entry.zone == "") then
+			entry.zone = zoneKey
+		end
+	end
+end
+
 -- Fresh ready scores tagged with this zone. Used for the 15s pulse and zone replies.
--- localOnly: only scores this client measured (never rebroadcast channel rows).
+-- localOnly: only scores this client measured. Zone replies pass false so a score
+-- whose measurer left can still be answered from a channel row.
 function GSX.CollectZoneScores(zoneKey, localOnly)
 	if type(zoneKey) ~= "string" or zoneKey == "" then
 		return nil
