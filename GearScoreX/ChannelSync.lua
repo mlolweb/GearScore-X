@@ -49,6 +49,8 @@ local zoneRaw = nil
 local zoneKey = nil
 local joinElapsed = 0
 local hideElapsed = 0
+local worldAt = nil
+local JOIN_AFTER = 8
 local zoneElapsed = 0
 local lastSendAt = 0
 local rawQueue = {}
@@ -173,6 +175,70 @@ local function hideChannel()
 	end
 end
 
+local function namedChannel(name)
+	if type(GetChannelName) ~= "function" then
+		return nil
+	end
+	local a, b = GetChannelName(name)
+	if type(a) == "number" and a > 0 then
+		return a
+	end
+	if type(b) == "number" and b > 0 then
+		return b
+	end
+	return nil
+end
+
+-- City channels take the low numbers. Joining before them makes GSXv1 channel 1.
+local function joinAllowed()
+	if namedChannel("General") or namedChannel("Trade") or namedChannel("LocalDefense") then
+		return true
+	end
+	if not worldAt then
+		if type(GetRealZoneText) == "function" then
+			local zone = GetRealZoneText()
+			if type(zone) == "string" and zone ~= "" then
+				worldAt = GetTime()
+			end
+		end
+	end
+	if not worldAt then
+		return false
+	end
+	return (GetTime() - worldAt) >= JOIN_AFTER
+end
+
+local function restoreSay(id)
+	local boxes = { _G.ChatFrameEditBox, _G.ChatFrame1EditBox }
+	local i
+	for i = 1, #boxes do
+		local box = boxes[i]
+		if box and box ~= boxes[i - 1] then
+			local kind, target
+			if box.GetAttribute then
+				kind = box:GetAttribute("chatType")
+				target = box:GetAttribute("channelTarget")
+			end
+			if kind == nil then
+				kind = box.chatType
+				target = box.channelTarget
+			end
+			local n = tonumber(target)
+			if kind == "CHANNEL" and (n == id or target == id or target == CHANNEL_NAME) then
+				if box.SetAttribute then
+					pcall(box.SetAttribute, box, "chatType", "SAY")
+					pcall(box.SetAttribute, box, "channelTarget", nil)
+				end
+				box.chatType = "SAY"
+				box.channelTarget = nil
+				if type(ChatEdit_UpdateHeader) == "function" then
+					pcall(ChatEdit_UpdateHeader, box)
+				end
+			end
+		end
+	end
+end
+
 local function isSyncChannel(channelString, channelName)
 	if channelName == CHANNEL_NAME or channelString == CHANNEL_NAME then
 		return true
@@ -237,20 +303,34 @@ local function readChannelId()
 	return nil
 end
 
+local function settleChannel()
+	local id = readChannelId()
+	if not id then
+		return
+	end
+	channelId = id
+	hideChannel()
+	restoreSay(id)
+end
+
 local function joinChannel()
+	if channelId and readChannelId() then
+		return
+	end
+	if not joinAllowed() then
+		return
+	end
 	if JoinTemporaryChannel then
 		pcall(JoinTemporaryChannel, CHANNEL_NAME)
 	end
 	if not readChannelId() and JoinChannelByName then
 		pcall(JoinChannelByName, CHANNEL_NAME)
 	end
-	local id = readChannelId()
-	if not id then
+	if not readChannelId() then
 		channelId = nil
 		return
 	end
-	channelId = id
-	hideChannel()
+	settleChannel()
 end
 
 local function isSelf(sender)
@@ -795,8 +875,11 @@ local function onNotice(...)
 	end
 	if notice == "YOU_LEFT" then
 		channelId = nil
+		worldAt = nil
+		joinChannel()
+		return
 	end
-	joinChannel()
+	settleChannel()
 end
 
 local function onEvent(self, event, ...)
@@ -815,6 +898,9 @@ local function onEvent(self, event, ...)
 	if event == "CHAT_MSG_CHANNEL_NOTICE" then
 		onNotice(...)
 		return
+	end
+	if event == "PLAYER_ENTERING_WORLD" or event == "ZONE_CHANGED_NEW_AREA" then
+		worldAt = nil
 	end
 	syncZone(true)
 end
