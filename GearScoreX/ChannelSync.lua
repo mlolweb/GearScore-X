@@ -23,9 +23,9 @@ local MIN_SUBSTANTIAL = 3
 local WAVE_TTL = 8
 -- One packed local-cache line every PULSE_INTERVAL (not per mouseover/inspect).
 local PULSE_INTERVAL = 15
--- Soft-delay the pulse ~2–4s after a short burst of the player's own (non-CHANNEL) chat.
-local CHAT_BUSY_WINDOW = 3
-local CHAT_BUSY_COUNT = 2
+-- Hold every GSX send while the chat box is open, and for 10s after the player's last chat line.
+-- A new player line restarts the 10s. Addon CHANNEL sends do not count as player chat.
+local CHAT_HOLD = 10
 local MAX_GS = 100000
 local MAX_ILVL = 400
 local MAX_RES = 20000
@@ -67,8 +67,10 @@ local dumpRows = {}
 local dumpHeader = nil
 local dumpMode = nil -- "pulse" or "reply"
 local lastPulseAt = 0
-local recentChats = {}
+local lastPlayerChatAt = 0
+local playerSending = false
 local chatHookInstalled = false
+local sendTextWrapped = false
 
 local GetTime = GetTime
 local UnitName = UnitName
@@ -504,43 +506,73 @@ local function clearDump()
 	dumpMode = nil
 end
 
-local function noteOutgoingChat()
-	local t = GetTime()
-	recentChats[#recentChats + 1] = t
-	local i = 1
-	while i <= #recentChats do
-		if t - recentChats[i] > CHAT_BUSY_WINDOW then
-			tremove(recentChats, i)
-		else
-			i = i + 1
-		end
+local function boxOpen(box)
+	if not box then
+		return false
 	end
+	if box.IsVisible and box:IsVisible() then
+		return true
+	end
+	if box.IsShown and box:IsShown() then
+		return true
+	end
+	return false
 end
 
-local function isChatBusy()
-	local t = GetTime()
-	local n = 0
-	local i = 1
-	while i <= #recentChats do
-		if t - recentChats[i] > CHAT_BUSY_WINDOW then
-			tremove(recentChats, i)
-		else
-			n = n + 1
-			i = i + 1
+-- 3.3.5 uses ChatFrameEditBox. Some clients also have ChatFrameNEditBox.
+local function chatBoxOpen()
+	if type(ChatEdit_GetActiveWindow) == "function" then
+		local box = ChatEdit_GetActiveWindow()
+		if box == true or boxOpen(box) then
+			return true
 		end
 	end
-	return n >= CHAT_BUSY_COUNT
+	if boxOpen(_G.ChatFrameEditBox) then
+		return true
+	end
+	local windows = NUM_CHAT_WINDOWS or 10
+	local i
+	for i = 1, windows do
+		if boxOpen(_G["ChatFrame" .. i .. "EditBox"]) then
+			return true
+		end
+	end
+	return false
+end
+
+local function holdForPlayerChat()
+	if chatBoxOpen() then
+		return true
+	end
+	if lastPlayerChatAt > 0 and (GetTime() - lastPlayerChatAt) < CHAT_HOLD then
+		return true
+	end
+	return false
 end
 
 local function installChatHook()
+	if not sendTextWrapped and type(ChatEdit_SendText) == "function" then
+		sendTextWrapped = true
+		local orig = ChatEdit_SendText
+		ChatEdit_SendText = function(editBox, addHistory)
+			playerSending = true
+			local ok, a, b, c = pcall(orig, editBox, addHistory)
+			playerSending = false
+			if not ok then
+				error(a)
+			end
+			return a, b, c
+		end
+	end
 	if chatHookInstalled or type(hooksecurefunc) ~= "function" then
 		return
 	end
 	chatHookInstalled = true
-	-- Only player chat types affect the soft gate; CHANNEL is the addon pulse/reply path.
-	hooksecurefunc("SendChatMessage", function(msg, chatType)
-		if running and chatType and chatType ~= "CHANNEL" then
-			noteOutgoingChat()
+	-- Only a line the player sent from the chat box starts or resets the hold.
+	-- GSX's own CHANNEL pulse/reply must not count, or the hold would never end.
+	hooksecurefunc("SendChatMessage", function()
+		if running and playerSending then
+			lastPlayerChatAt = GetTime()
 		end
 	end)
 end
@@ -773,7 +805,7 @@ local function tryPulse()
 	if not sendSlotFree() then
 		return
 	end
-	if isChatBusy() then
+	if holdForPlayerChat() then
 		return
 	end
 	refreshZone()
@@ -807,6 +839,9 @@ local function pumpSend()
 		return
 	end
 	local now = GetTime()
+	if holdForPlayerChat() then
+		return
+	end
 	if (now - lastSendAt) < SEND_GAP then
 		return
 	end
@@ -963,7 +998,8 @@ local function onUpdate(self, elapsed)
 	end
 	if replyAt and GetTime() >= replyAt then
 		-- Wait until the send path is free; zone Q may interrupt a pending pulse.
-		if #rawQueue > 0 or (GetTime() - lastSendAt) < SEND_GAP then
+		-- Also wait out the player-chat hold so a reply is not sent while the player is typing.
+		if holdForPlayerChat() or #rawQueue > 0 or (GetTime() - lastSendAt) < SEND_GAP then
 			replyAt = GetTime() + 0.05
 		else
 			replyAt = nil
@@ -1017,9 +1053,7 @@ function GSX.StopChannelSync()
 	for hex in pairs(seenWave) do
 		seenWave[hex] = nil
 	end
-	for i = #recentChats, 1, -1 do
-		recentChats[i] = nil
-	end
+	lastPlayerChatAt = 0
 	replyAt = nil
 	if channelId and LeaveChannelByName then
 		pcall(LeaveChannelByName, CHANNEL_NAME)
