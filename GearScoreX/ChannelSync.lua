@@ -44,6 +44,7 @@ local CHANNEL_EVENTS = {
 local frame = CreateFrame("Frame")
 local running = false
 local filterInstalled = false
+local listHookInstalled = false
 local channelId = nil
 local zoneRaw = nil
 local zoneKey = nil
@@ -160,6 +161,35 @@ local function refreshZone()
 	end
 	zoneRaw = text
 	zoneKey = string_lower(text)
+end
+
+-- The options list is built from every joined channel. Drop GSXv1 so the row is not shown.
+local function hideChannelListRow()
+	local list = CHAT_CONFIG_CHANNEL_LIST
+	if type(list) ~= "table" then
+		return
+	end
+	local kept = {}
+	local i
+	for i = 1, #list do
+		local row = list[i]
+		local name = row and row.channelName
+		if type(name) ~= "string" or string_lower(name) ~= "gsxv1" then
+			kept[#kept + 1] = row
+		end
+	end
+	CHAT_CONFIG_CHANNEL_LIST = kept
+end
+
+local function installChannelListHook()
+	if listHookInstalled or type(hooksecurefunc) ~= "function" then
+		return
+	end
+	if type(CreateChatChannelList) ~= "function" then
+		return
+	end
+	listHookInstalled = true
+	hooksecurefunc("CreateChatChannelList", hideChannelListRow)
 end
 
 local function hideChannel()
@@ -958,6 +988,7 @@ function GSX.StartChannelSync()
 	running = true
 	installFilter()
 	installChatHook()
+	installChannelListHook()
 	refreshZone()
 	lastPulseAt = GetTime()
 	if zoneKey then
