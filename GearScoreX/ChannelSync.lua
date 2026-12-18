@@ -9,33 +9,32 @@ GearScoreX = GSX
 local CHANNEL_NAME = "GSXv1"
 local PREFIX = "GSX1"
 local CMD_UPDATE = "UPD"
-local SEND_GAP = 0.5
-local JOIN_RETRY = 1.5
+local SEND_GAP = 1.0
+local JOIN_RETRY_MIN = 1.5
+local JOIN_RETRY_MAX = 10
 local HIDE_AGAIN = 5
 local ZONE_POLL = 1
 local FUTURE_SKEW = 30
 local DUMP_CAP = 8
 local MAX_PACKET = 220
 local REPLY_WAIT = 8
--- Full cache replies per request. A line with fewer than MIN_SUBSTANTIAL scores does not count.
 local ANSWER_CAP = 3
-local MIN_SUBSTANTIAL = 3
 local WAVE_TTL = 8
--- Packed local-cache share every PULSE_INTERVAL (not per mouseover/inspect).
-local PULSE_INTERVAL = 15
--- A pulse may use several paced lines so older scores are not dropped after the first packet.
--- Leftovers wait for the next pulse, and scores that waited longest go first.
-local PULSE_LINE_CAP = 8
--- No same-zone packet from another GearScoreX user for this long: stop pulsing.
--- A zone Q, or another user's B/UPD, starts the pulses again.
+local PRIORITY_DELAY = 3
+local REFRESH_INTERVAL = 75
+local PULSE_LINE_CAP = 3
 local PEER_SILENCE = 60
--- Hold every GSX send while the player is typing, and for 10s after the last chat line.
--- A new player line restarts the 10s. Addon CHANNEL sends do not count as player chat.
+local REDISCOVER_MIN = 60
+local REDISCOVER_MAX = 120
+local H_SUPPRESS = 20
 local CHAT_HOLD = 10
+local R_DELAY = 0.25
+local R_COOLDOWN = 30
+local R_GAP = 2
+local R_REPLY_WAIT = 4
 local MAX_GS = 100000
 local MAX_ILVL = 400
 local MAX_RES = 20000
--- Character names are at most 12 letters. Accented letters use extra bytes.
 local MAX_NAME_BYTES = 48
 
 local CHANNEL_EVENTS = {
@@ -55,6 +54,7 @@ local channelId = nil
 local zoneRaw = nil
 local zoneKey = nil
 local joinElapsed = 0
+local joinWait = JOIN_RETRY_MIN
 local hideElapsed = 0
 local zoneElapsed = 0
 local lastSendAt = 0
@@ -62,22 +62,32 @@ local rawQueue = {}
 local replyAt = nil
 local lastReplyAt = 0
 local waveUntil = 0
-local substantialHeard = 0
-local sentSubstantial = 0
+local answersHeard = 0
+local sentAnswers = 0
 local seenWave = {}
 local lastNotedKey = nil
 local lastNotedAt = 0
 local dumpRows = {}
 local dumpHeader = nil
-local dumpMode = nil -- "pulse" or "reply"
-local lastPulseAt = 0
+local dumpMode = nil
+local lastRefreshAt = 0
 local pulseLinesSent = 0
 local lastPulseShared = {}
 local lastPeerAt = 0
 local listenStartedAt = 0
 local pulsePaused = false
+local nextDiscoverAt = 0
+local lastHAt = 0
 local lastPlayerChatAt = 0
 local chatHookInstalled = false
+local dirtyLocal = {}
+local priorityAt = nil
+local pendingR = {}
+local lastRGuidAt = {}
+local lastRSendAt = 0
+local targetReplyAt = nil
+local targetReplyGuid = nil
+local lastTargetReplyAt = 0
 local clearDump
 
 local GetTime = GetTime
@@ -87,11 +97,13 @@ local string_find = string.find
 local string_sub = string.sub
 local string_match = string.match
 local string_lower = string.lower
+local string_upper = string.upper
 local string_gsub = string.gsub
 local string_gmatch = string.gmatch
 local tinsert = tinsert
 local tremove = tremove
 local math_floor = math.floor
+local math_random = math.random
 
 local function trim(text)
 	if type(text) ~= "string" then
@@ -104,7 +116,6 @@ local function trim(text)
 	return text
 end
 
--- Chat may wrap a line in |cAARRGGBB ... |r. The visible text still looks like GSX1#...
 local function stripEscapes(text)
 	if type(text) ~= "string" then
 		return text
@@ -152,6 +163,16 @@ local function unixNow()
 		return nil
 	end
 	return time()
+end
+
+local function normGuid(guid)
+	if GSX.NormGuid then
+		return GSX.NormGuid(guid)
+	end
+	if type(guid) ~= "string" then
+		return nil
+	end
+	return guid
 end
 
 local function refreshZone()
@@ -206,10 +227,33 @@ local function namedChannel(name)
 	return nil
 end
 
--- City channels take the low numbers. Joining before them makes GSXv1 channel 1
--- and moves the chat box onto it. There is no timed fallback: wait until one exists.
-local function joinAllowed()
+local function otherChannelReady()
+	if type(GetChannelList) == "function" then
+		local list = { GetChannelList() }
+		local i = 1
+		while i <= #list do
+			local a, b = list[i], list[i + 1]
+			local id, name
+			if type(a) == "number" then
+				id, name = a, b
+				i = i + 3
+			elseif type(b) == "number" then
+				id, name = b, a
+				i = i + 3
+			else
+				i = i + 1
+			end
+			if type(id) == "number" and id > 0 and type(name) == "string" and name ~= CHANNEL_NAME then
+				return true
+			end
+		end
+	end
 	return namedChannel("General") or namedChannel("Trade") or namedChannel("LocalDefense")
+end
+
+-- City channels take the low numbers. Joining before them makes GSXv1 channel 1.
+local function joinAllowed()
+	return otherChannelReady()
 end
 
 local function isSyncChannel(channelString, channelName)
@@ -239,7 +283,6 @@ end
 
 local function readFilterArgs(...)
 	local a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11 = ...
-	-- 3.3.5 passes (chatFrame, event, message, ...). Some cores pass the message first.
 	if type(a2) == "string" and string_sub(a2, 1, 8) == "CHAT_MSG" then
 		return a3, a4, a6, a11
 	end
@@ -252,10 +295,7 @@ local function installFilter()
 	end
 	filterInstalled = true
 	ChatFrame_AddMessageEventFilter("CHAT_MSG_CHANNEL", function(...)
-		local msg, sender, channelString, channelName = readFilterArgs(...)
-		if msg and GSX.HandleChannelMessage then
-			GSX.HandleChannelMessage(msg, sender, channelString, channelName)
-		end
+		local msg, _, channelString, channelName = readFilterArgs(...)
 		if suppressChannelMessage(msg, channelString, channelName) then
 			return true
 		end
@@ -300,8 +340,13 @@ local function joinChannel()
 	end
 	if not readChannelId() then
 		channelId = nil
+		joinWait = joinWait * 1.5
+		if joinWait > JOIN_RETRY_MAX then
+			joinWait = JOIN_RETRY_MAX
+		end
 		return
 	end
+	joinWait = JOIN_RETRY_MIN
 	settleChannel()
 end
 
@@ -317,7 +362,6 @@ local function isSelf(sender)
 	return short == mine
 end
 
--- Names on the wire cannot contain the packet separators. Letters outside A-Z are kept.
 local function validName(name)
 	if type(name) ~= "string" then
 		return false
@@ -349,8 +393,6 @@ local function acceptableStamp(stamp)
 		return true
 	end
 	local age = nowStamp - stamp
-	-- A few minutes old on the same clock is stale. A stamp days away is the
-	-- other client's clock (private servers do not share one epoch) and is kept.
 	if age < -FUTURE_SKEW then
 		return -age > 86400
 	end
@@ -359,6 +401,25 @@ local function acceptableStamp(stamp)
 		return false
 	end
 	return true
+end
+
+local function stampAge(stamp)
+	local nowStamp = unixNow()
+	if not nowStamp or not stamp then
+		return 0
+	end
+	local age = nowStamp - stamp
+	if age < 0 then
+		age = 0
+	end
+	local delta = nowStamp - stamp
+	if delta < 0 then
+		delta = -delta
+	end
+	if delta > 86400 then
+		return 0
+	end
+	return age
 end
 
 local function parseUpdate(msg)
@@ -400,11 +461,12 @@ local function parseUpdate(msg)
 	return {
 		zone = zone,
 		name = name,
-		guid = guid,
+		guid = normGuid(guid),
 		gs = gs,
 		ilvl = ilvl,
 		res = res,
 		stamp = stamp,
+		age = stampAge(stamp),
 	}
 end
 
@@ -433,21 +495,49 @@ local function requestZoneCache()
 	enqueueRaw(PREFIX .. "#Q#" .. zoneRaw, true)
 end
 
+local function sendPresence()
+	if not running or not zoneRaw then
+		return
+	end
+	local now = GetTime()
+	if lastHAt > 0 and (now - lastHAt) < H_SUPPRESS then
+		return
+	end
+	enqueueRaw(PREFIX .. "#H#" .. zoneRaw .. "#" .. tostring(GSX.SCORING_REVISION or 21), false)
+	lastHAt = now
+end
+
 local function notePeer()
 	lastPeerAt = GetTime()
 	pulsePaused = false
+	nextDiscoverAt = 0
 end
 
 local function resetPeerWatch()
 	lastPeerAt = 0
 	listenStartedAt = GetTime()
 	pulsePaused = false
-	if dumpMode == "pulse" then
+	nextDiscoverAt = 0
+	if dumpMode == "refresh" or dumpMode == "priority" then
 		clearDump()
 	end
 end
 
--- True while a same-zone peer was heard recently, or during the first minute of listening.
+local function hasLocalScores()
+	if not zoneKey or not GSX.CollectZoneScores then
+		return false
+	end
+	local rows = GSX.CollectZoneScores(zoneKey, true)
+	return rows and #rows > 0
+end
+
+local function scheduleDiscover()
+	if nextDiscoverAt > 0 then
+		return
+	end
+	nextDiscoverAt = GetTime() + REDISCOVER_MIN + math_random() * (REDISCOVER_MAX - REDISCOVER_MIN)
+end
+
 local function pulseAllowed()
 	if pulsePaused then
 		return false
@@ -459,34 +549,13 @@ local function pulseAllowed()
 	end
 	if since > 0 and (now - since) >= PEER_SILENCE then
 		pulsePaused = true
-		if dumpMode == "pulse" then
+		if dumpMode == "refresh" or dumpMode == "priority" then
 			clearDump()
 		end
+		scheduleDiscover()
 		return false
 	end
 	return true
-end
-
-local function syncZone(allowRequest)
-	local prev = zoneKey
-	refreshZone()
-	if not allowRequest or not running or not zoneKey or zoneKey == prev then
-		return
-	end
-	-- Peers from the previous zone do not count here.
-	resetPeerWatch()
-	requestZoneCache()
-end
-
-local function hexOfGuid(guid)
-	if type(guid) ~= "string" then
-		return nil
-	end
-	local hex = string_match(guid, "^0x([0-9A-Fa-f]+)$")
-	if not hex or #hex > 16 then
-		return nil
-	end
-	return hex
 end
 
 clearDump = function()
@@ -497,9 +566,81 @@ clearDump = function()
 	dumpMode = nil
 end
 
--- 3.3.5 IM chat leaves the edit box shown at low alpha when nobody is typing.
--- IsShown/IsVisible stay true, so those must not hold the pulse or it never sends.
--- ChatEdit_ActivateChat sets the active window and focus; deactivate clears both.
+local function clearRaw()
+	for i = #rawQueue, 1, -1 do
+		rawQueue[i] = nil
+	end
+end
+
+local function resetWave(now)
+	answersHeard = 0
+	sentAnswers = 0
+	for hex in pairs(seenWave) do
+		seenWave[hex] = nil
+	end
+	waveUntil = now + WAVE_TTL
+end
+
+local function beginWave()
+	local now = GetTime()
+	if now > waveUntil then
+		resetWave(now)
+	end
+end
+
+local function restartZoneSync()
+	clearRaw()
+	clearDump()
+	replyAt = nil
+	lastReplyAt = 0
+	targetReplyAt = nil
+	targetReplyGuid = nil
+	waveUntil = 0
+	answersHeard = 0
+	sentAnswers = 0
+	for hex in pairs(seenWave) do
+		seenWave[hex] = nil
+	end
+	pulseLinesSent = 0
+	priorityAt = nil
+	for guid in pairs(dirtyLocal) do
+		dirtyLocal[guid] = nil
+	end
+	resetPeerWatch()
+	if not readChannelId() then
+		channelId = nil
+		joinChannel()
+	else
+		settleChannel()
+	end
+	if running and zoneKey then
+		requestZoneCache()
+		sendPresence()
+		beginWave()
+	end
+end
+
+local function syncZone(allowRequest)
+	local prev = zoneKey
+	refreshZone()
+	if not allowRequest or not running or not zoneKey or zoneKey == prev then
+		return
+	end
+	restartZoneSync()
+end
+
+local function hexOfGuid(guid)
+	guid = normGuid(guid)
+	if type(guid) ~= "string" then
+		return nil
+	end
+	local hex = string_match(guid, "^0x([0-9A-Fa-f]+)$")
+	if not hex or #hex > 16 then
+		return nil
+	end
+	return hex
+end
+
 local function boxHasFocus(box)
 	if not box or not box.HasFocus then
 		return false
@@ -557,8 +698,6 @@ local function installChatHook()
 		return
 	end
 	chatHookInstalled = true
-	-- Do not replace ChatEdit_SendText. That taints the chat box and blocks Blizzard chat.
-	-- Count the player's own lines. GSX channel payloads do not start the hold.
 	hooksecurefunc("SendChatMessage", function(msg, chatType)
 		if not running then
 			return
@@ -574,7 +713,7 @@ local function sendSlotFree()
 	if not channelId then
 		return false
 	end
-	if replyAt then
+	if replyAt or targetReplyAt then
 		return false
 	end
 	if dumpHeader and #dumpRows > 0 then
@@ -589,38 +728,26 @@ local function sendSlotFree()
 	return true
 end
 
-local function resetWave(now)
-	substantialHeard = 0
-	sentSubstantial = 0
-	for hex in pairs(seenWave) do
-		seenWave[hex] = nil
-	end
-	waveUntil = now + WAVE_TTL
-end
-
-local function beginWave()
-	local now = GetTime()
-	if now > waveUntil then
-		resetWave(now)
-	end
-end
-
 local function markSeenBody(body)
 	local count = 0
 	if type(body) ~= "string" then
 		return 0
 	end
 	for rec in string_gmatch(body, "[^;]+") do
-		local hex = string_match(rec, "^[^:;|#]+:%d+:%d+:%d+:%d+:([0-9A-Fa-f]+)$")
+		local age, hex = string_match(rec, "^[^:;|#]+:%d+:%d+:%d+:(%d+):([0-9A-Fa-f]+)$")
 		if hex then
-			seenWave[string_lower(hex)] = true
+			hex = string_upper(hex)
+			age = tonumber(age) or 0
+			local prev = seenWave[hex]
+			if not prev or age < prev then
+				seenWave[hex] = age
+			end
 			count = count + 1
 		end
 	end
 	return count
 end
 
--- Full answers share the cap. A line with only one or two scores does not.
 local function noteHeardBatch(sender, body)
 	if type(body) ~= "string" or body == "" then
 		return
@@ -635,18 +762,14 @@ local function noteHeardBatch(sender, body)
 	if now > waveUntil then
 		resetWave(now)
 	end
-	local count = markSeenBody(body)
-	if count >= MIN_SUBSTANTIAL then
-		substantialHeard = substantialHeard + 1
-	end
+	markSeenBody(body)
+	answersHeard = answersHeard + 1
 end
 
-local function noteSentBatch(body, substantial)
+local function noteSentBatch(body)
 	markSeenBody(body)
-	if substantial then
-		substantialHeard = substantialHeard + 1
-		sentSubstantial = sentSubstantial + 1
-	end
+	answersHeard = answersHeard + 1
+	sentAnswers = sentAnswers + 1
 end
 
 local function notePulseBody(body)
@@ -657,55 +780,66 @@ local function notePulseBody(body)
 	for rec in string_gmatch(body, "[^;]+") do
 		local hex = string_match(rec, "^[^:;|#]+:%d+:%d+:%d+:%d+:([0-9A-Fa-f]+)$")
 		if hex then
-			lastPulseShared[string_lower(hex)] = now
+			lastPulseShared[string_upper(hex)] = now
 		end
 	end
 end
 
--- mode "pulse": local scores, least recently pulsed first, several paced lines.
--- mode "reply": answer a zone Q, including fresh channel rows, newest first.
-local function sendZoneDump(mode)
+local function rowAge(row, base, ttl)
+	if row.age then
+		local age = math_floor(row.age)
+		if age < 0 then
+			age = 0
+		elseif age > ttl then
+			age = ttl
+		end
+		return age
+	end
+	local age = base - math_floor(row.unix or base)
+	if age < 0 then
+		age = 0
+	elseif age > ttl then
+		age = ttl
+	end
+	return age
+end
+
+local function sendZoneDump(mode, onlyGuid)
 	clearDump()
 	if not zoneRaw or not zoneKey or not GSX.CollectZoneScores or not unixNow() then
 		return
 	end
 	mode = mode or "reply"
-	local rows = GSX.CollectZoneScores(zoneKey, mode == "pulse")
+	local localOnly = mode ~= "reply"
+	local rows = GSX.CollectZoneScores(zoneKey, localOnly)
 	if not rows or #rows == 0 then
 		return
 	end
-	if mode == "pulse" then
-		-- Scores that have waited longest go first, so a line cap cannot starve them.
+	if mode == "refresh" or mode == "priority" then
 		table.sort(rows, function(a, b)
 			local ah = hexOfGuid(a.guid)
 			local bh = hexOfGuid(b.guid)
 			local at = 0
 			local bt = 0
 			if ah then
-				at = lastPulseShared[string_lower(ah)] or 0
+				at = lastPulseShared[string_upper(ah)] or 0
 			end
 			if bh then
-				bt = lastPulseShared[string_lower(bh)] or 0
+				bt = lastPulseShared[string_upper(bh)] or 0
 			end
 			if at ~= bt then
 				return at < bt
 			end
-			local as = a.seen or 0
-			local bs = b.seen or 0
-			if as ~= bs then
-				return as > bs
-			end
-			return (a.unix or 0) > (b.unix or 0)
+			return (a.seen or 0) > (b.seen or 0)
 		end)
 	else
-		-- Most recently stored score first, so a cut reply still keeps the newest.
 		table.sort(rows, function(a, b)
 			local as = a.seen or 0
 			local bs = b.seen or 0
 			if as ~= bs then
 				return as > bs
 			end
-			return (a.unix or 0) > (b.unix or 0)
+			return (a.age or 0) < (b.age or 0)
 		end)
 	end
 	local base = math_floor(unixNow())
@@ -715,26 +849,30 @@ local function sendZoneDump(mode)
 	for i = 1, #rows do
 		local row = rows[i]
 		local hex = hexOfGuid(row.guid)
-		local age = base - math_floor(row.unix or base)
-		if age < 0 then
-			age = 0
-		elseif age > ttl then
-			age = ttl
-		end
+		local guid = hex and ("0x" .. string_upper(hex))
+		local include = false
 		if hex and validName(row.name) then
-			hex = string_lower(hex)
-			local include = false
-			if mode == "pulse" then
+			if onlyGuid then
+				include = guid == onlyGuid
+			elseif mode == "priority" then
+				include = dirtyLocal[guid] and true or false
+			elseif mode == "refresh" then
 				include = true
 			else
-				include = not seenWave[hex]
+				local heard = seenWave[string_upper(hex)]
+				local age = rowAge(row, base, ttl)
+				include = (not heard) or age < heard
 			end
-			if include then
-				dumpRows[#dumpRows + 1] = {
-					hex = hex,
-					rec = string_format("%s:%d:%d:%d:%d:%s", row.name, row.gs, row.ilvl, row.res, age, hex),
-				}
-			end
+		end
+		if include then
+			hex = string_lower(hex)
+			local age = rowAge(row, base, ttl)
+			dumpRows[#dumpRows + 1] = {
+				hex = string_upper(hex),
+				guid = guid,
+				age = age,
+				rec = string_format("%s:%d:%d:%d:%d:%s", row.name, row.gs, row.ilvl, row.res, age, hex),
+			}
 		end
 	end
 	if #dumpRows == 0 then
@@ -742,13 +880,13 @@ local function sendZoneDump(mode)
 	end
 end
 
--- One packed line. Pulse keeps the rest for the next send slot. Reply stops when the request has enough full answers.
 local function takeDumpMessage()
 	local mode = dumpMode
 	if mode == "reply" then
 		local i = 1
 		while dumpHeader and i <= #dumpRows do
-			if seenWave[dumpRows[i].hex] then
+			local heard = seenWave[dumpRows[i].hex]
+			if heard and (dumpRows[i].age or 0) >= heard then
 				tremove(dumpRows, i)
 			else
 				i = i + 1
@@ -759,16 +897,15 @@ local function takeDumpMessage()
 		clearDump()
 		return nil
 	end
-	local slots = ANSWER_CAP - substantialHeard
+	local slots = ANSWER_CAP - answersHeard
 	local maxParts = 100
-	if mode == "pulse" then
-		maxParts = 100
-	elseif slots <= 0 then
-		if sentSubstantial > 0 then
+	if mode == "reply" or mode == "target" then
+		if mode == "reply" and slots <= 0 then
 			clearDump()
 			return nil
 		end
-		maxParts = MIN_SUBSTANTIAL - 1
+	elseif mode == "priority" or mode == "refresh" then
+		maxParts = 100
 	end
 	local parts = {}
 	local size = #dumpHeader
@@ -794,34 +931,43 @@ local function takeDumpMessage()
 		return nil
 	end
 	for n = #used, 1, -1 do
+		local row = dumpRows[used[n]]
+		if row and row.guid then
+			dirtyLocal[row.guid] = nil
+		end
 		tremove(dumpRows, used[n])
 	end
 	local header = dumpHeader
 	local body = table.concat(parts, ";")
-	local substantial = #parts >= MIN_SUBSTANTIAL
-	if mode == "pulse" then
-		if #dumpRows == 0 then
-			dumpHeader = nil
-			dumpMode = nil
-		end
-	elseif slots <= 0 or not substantial then
-		clearDump()
-	elseif #dumpRows == 0 then
+	if #dumpRows == 0 then
 		dumpHeader = nil
 		dumpMode = nil
 	end
-	return header .. body, substantial, body, mode
+	return header .. body, body, mode
 end
 
 local function replyDelay()
-	local name = UnitName("player")
-	local hash = 0
-	if type(name) == "string" then
-		for i = 1, #name do
-			hash = hash + string.byte(name, i)
+	local delay = 0.5 + math_random() * 2.5
+	local recent = 0
+	if zoneKey and GSX.CollectZoneScores then
+		local rows = GSX.CollectZoneScores(zoneKey, false)
+		if rows then
+			for i = 1, #rows do
+				if (rows[i].age or 999) <= 60 then
+					recent = recent + 1
+				end
+			end
 		end
 	end
-	return 0.35 + (hash % 8) * 0.15
+	if recent >= 6 then
+		delay = delay - 0.4
+	elseif recent >= 3 then
+		delay = delay - 0.2
+	end
+	if delay < 0.5 then
+		delay = 0.5
+	end
+	return delay
 end
 
 local function scheduleZoneReply()
@@ -829,21 +975,27 @@ local function scheduleZoneReply()
 	if replyAt or (t - lastReplyAt) < REPLY_WAIT then
 		return
 	end
-	-- Zone request wins over a pending pulse dump.
-	if dumpMode == "pulse" then
+	if dumpMode == "refresh" or dumpMode == "priority" then
 		clearDump()
-		lastPulseAt = GetTime()
 	end
 	beginWave()
 	replyAt = t + replyDelay()
 end
 
-local function tryPulse()
+local function scheduleTargetReply(guid)
+	local t = GetTime()
+	if targetReplyAt or (t - lastTargetReplyAt) < R_REPLY_WAIT then
+		return
+	end
+	targetReplyGuid = guid
+	targetReplyAt = t + 0.4 + math_random() * 1.2
+end
+
+local function tryPriority()
 	if not pulseAllowed() then
 		return
 	end
-	local now = GetTime()
-	if (now - lastPulseAt) < PULSE_INTERVAL then
+	if not priorityAt or GetTime() < priorityAt then
 		return
 	end
 	if not sendSlotFree() then
@@ -852,12 +1004,111 @@ local function tryPulse()
 	if holdForPlayerChat() then
 		return
 	end
-	refreshZone()
-	sendZoneDump("pulse")
+	sendZoneDump("priority")
+	priorityAt = nil
 	pulseLinesSent = 0
-	-- If there was nothing local to share, avoid retrying every frame.
+end
+
+local function tryRefresh()
+	if not pulseAllowed() then
+		return
+	end
+	local now = GetTime()
+	if (now - lastRefreshAt) < REFRESH_INTERVAL then
+		return
+	end
+	if not sendSlotFree() then
+		return
+	end
+	if holdForPlayerChat() then
+		return
+	end
+	sendZoneDump("refresh")
+	pulseLinesSent = 0
 	if not dumpHeader then
-		lastPulseAt = now
+		lastRefreshAt = now
+	end
+end
+
+local function tryDiscover()
+	if not pulsePaused then
+		return
+	end
+	if GetTime() < nextDiscoverAt then
+		return
+	end
+	if holdForPlayerChat() then
+		return
+	end
+	if hasLocalScores() then
+		requestZoneCache()
+	end
+	sendPresence()
+	nextDiscoverAt = GetTime() + REDISCOVER_MIN + math_random() * (REDISCOVER_MAX - REDISCOVER_MIN)
+end
+
+local function tryRemoteRequests()
+	local now = GetTime()
+	if (now - lastRSendAt) < R_GAP then
+		return
+	end
+	if holdForPlayerChat() or not channelId then
+		return
+	end
+	for guid, at in pairs(pendingR) do
+		if GSX.GetCached and GSX.GetCached(guid) then
+			pendingR[guid] = nil
+		elseif now >= at then
+			local last = lastRGuidAt[guid] or 0
+			if (now - last) >= R_COOLDOWN then
+				local hex = hexOfGuid(guid)
+				if hex and zoneRaw then
+					enqueueRaw(PREFIX .. "#R#" .. zoneRaw .. "#" .. string_lower(hex), false)
+					lastRGuidAt[guid] = now
+					lastRSendAt = now
+				end
+			end
+			pendingR[guid] = nil
+			return
+		end
+	end
+end
+
+function GSX.RequestRemoteScore(guid)
+	guid = normGuid(guid)
+	if not guid or not running then
+		return
+	end
+	if GSX.GetCached and GSX.GetCached(guid) then
+		return
+	end
+	if pendingR[guid] then
+		return
+	end
+	local last = lastRGuidAt[guid] or 0
+	if last > 0 and (GetTime() - last) < R_COOLDOWN then
+		return
+	end
+	pendingR[guid] = GetTime() + R_DELAY
+end
+
+function GSX.CancelRemoteScoreRequest(guid)
+	guid = normGuid(guid)
+	if guid then
+		pendingR[guid] = nil
+	end
+end
+
+function GSX.NoteLocalScore(guid, changed)
+	guid = normGuid(guid)
+	if not guid then
+		return
+	end
+	if changed then
+		dirtyLocal[guid] = true
+		if not priorityAt then
+			priorityAt = GetTime() + PRIORITY_DELAY
+		end
 	end
 end
 
@@ -865,6 +1116,12 @@ local function sendPayload(payload)
 	if not payload or type(SendChatMessage) ~= "function" then
 		return false
 	end
+	local id = readChannelId()
+	if not id then
+		channelId = nil
+		return false
+	end
+	channelId = id
 	local lang = nil
 	if type(GetDefaultLanguage) == "function" then
 		lang = GetDefaultLanguage("player")
@@ -893,28 +1150,29 @@ local function pumpSend()
 		sendPayload(tremove(rawQueue, 1))
 		return
 	end
-	if dumpMode == "pulse" and not pulseAllowed() then
+	if (dumpMode == "refresh" or dumpMode == "priority") and not pulseAllowed() then
 		return
 	end
-	local payload, substantial, body, mode = takeDumpMessage()
+	local payload, body, mode = takeDumpMessage()
 	if payload then
 		local sentOk = sendPayload(payload)
-		if mode == "pulse" then
+		if mode == "refresh" or mode == "priority" then
 			if sentOk then
 				notePulseBody(body)
 			end
 			pulseLinesSent = pulseLinesSent + 1
 			if pulseLinesSent >= PULSE_LINE_CAP or not dumpHeader or #dumpRows == 0 then
 				clearDump()
-				lastPulseAt = GetTime()
+				if mode == "refresh" then
+					lastRefreshAt = GetTime()
+				end
 			end
-		elseif mode == "reply" then
-			noteSentBatch(body, substantial)
+		elseif mode == "reply" or mode == "target" then
+			noteSentBatch(body)
 		end
 	end
 end
 
--- Kept for callers / tests. Live publishing is the 15s pulse + zone Q reply only.
 function GSX.BroadcastScore()
 end
 
@@ -929,7 +1187,7 @@ local function handleBatch(msg, sender)
 	end
 	rev = parseInt(rev, 0, 1000000)
 	base = parseInt(base, 1, 9999999999)
-	if not rev or not base or rev ~= GSX.SCORING_REVISION or not acceptableStamp(base) then
+	if not rev or not base or rev ~= GSX.SCORING_REVISION then
 		return false
 	end
 	notePeer()
@@ -944,7 +1202,10 @@ local function handleBatch(msg, sender)
 		age = parseInt(age, 0, ttl)
 		if validName(name) and gs and ilvl and res and age and hex and #hex <= 16 then
 			local stamp = base - age
-			if acceptableStamp(stamp) and GSX.MergeRemoteScore("0x" .. hex, name, gs, ilvl, res, stamp, zoneKey) then
+			if not acceptableStamp(base) then
+				stamp = (unixNow() or base) - age
+			end
+			if GSX.MergeRemoteScore(normGuid("0x" .. hex), name, gs, ilvl, res, stamp, zoneKey, age) then
 				changed = true
 			end
 		end
@@ -963,7 +1224,42 @@ local function handleRequest(msg)
 	return true
 end
 
+local function handlePresence(msg)
+	local zone, rev = string_match(msg, "^" .. PREFIX .. "|H|([^|]*)|([^|]*)$")
+	zone = trim(zone)
+	rev = parseInt(rev, 0, 1000000)
+	if not zone or not rev or not zoneKey or normZone(zone) ~= zoneKey then
+		return false
+	end
+	if rev ~= GSX.SCORING_REVISION then
+		return false
+	end
+	notePeer()
+	lastHAt = GetTime()
+	return true
+end
+
+local function handleTarget(msg)
+	local zone, hex = string_match(msg, "^" .. PREFIX .. "|R|([^|]*)|([^|]*)$")
+	zone = trim(zone)
+	if not zone or not hex or not zoneKey or normZone(zone) ~= zoneKey then
+		return false
+	end
+	if not string_match(hex, "^[0-9A-Fa-f]+$") or #hex > 16 then
+		return false
+	end
+	notePeer()
+	local guid = normGuid("0x" .. hex)
+	if guid and GSX.GetCached and GSX.GetCached(guid) then
+		scheduleTargetReply(guid)
+	end
+	return true
+end
+
 function GSX.HandleChannelMessage(msg, sender, channelString, channelName)
+	if not isSyncChannel(channelString, channelName) then
+		return false
+	end
 	if isSelf(sender) then
 		return false
 	end
@@ -971,7 +1267,6 @@ function GSX.HandleChannelMessage(msg, sender, channelString, channelName)
 	if not msg then
 		return false
 	end
-	refreshZone()
 	local cmd = string_match(msg, "^" .. PREFIX .. "|([^|]*)")
 	if cmd == "B" then
 		return handleBatch(msg, sender)
@@ -979,12 +1274,18 @@ function GSX.HandleChannelMessage(msg, sender, channelString, channelName)
 	if cmd == "Q" then
 		return handleRequest(msg)
 	end
+	if cmd == "H" then
+		return handlePresence(msg)
+	end
+	if cmd == "R" then
+		return handleTarget(msg)
+	end
 	local packet = parseUpdate(msg)
 	if not packet or not GSX.MergeRemoteScore then
 		return false
 	end
 	notePeer()
-	return GSX.MergeRemoteScore(packet.guid, packet.name, packet.gs, packet.ilvl, packet.res, packet.stamp, zoneKey) and true or false
+	return GSX.MergeRemoteScore(packet.guid, packet.name, packet.gs, packet.ilvl, packet.res, packet.stamp, zoneKey, packet.age) and true or false
 end
 
 local function onNotice(...)
@@ -1030,7 +1331,7 @@ local function onUpdate(self, elapsed)
 	elapsed = elapsed or 0
 	if not channelId then
 		joinElapsed = joinElapsed + elapsed
-		if joinElapsed >= JOIN_RETRY then
+		if joinElapsed >= joinWait then
 			joinElapsed = 0
 			joinChannel()
 		end
@@ -1050,21 +1351,34 @@ local function onUpdate(self, elapsed)
 		syncZone(true)
 	end
 	if replyAt and GetTime() >= replyAt then
-		-- Wait until the send path is free; zone Q may interrupt a pending pulse.
-		-- Also wait out the player-chat hold so a reply is not sent while the player is typing.
 		if holdForPlayerChat() or #rawQueue > 0 or (GetTime() - lastSendAt) < SEND_GAP then
 			replyAt = GetTime() + 0.05
 		else
 			replyAt = nil
 			lastReplyAt = GetTime()
-			if dumpMode == "pulse" then
+			if dumpMode == "refresh" or dumpMode == "priority" then
 				clearDump()
-				lastPulseAt = GetTime()
 			end
 			sendZoneDump("reply")
 		end
 	end
-	tryPulse()
+	if targetReplyAt and GetTime() >= targetReplyAt then
+		if holdForPlayerChat() or #rawQueue > 0 or (GetTime() - lastSendAt) < SEND_GAP then
+			targetReplyAt = GetTime() + 0.05
+		else
+			local guid = targetReplyGuid
+			targetReplyAt = nil
+			targetReplyGuid = nil
+			lastTargetReplyAt = GetTime()
+			if guid then
+				sendZoneDump("target", guid)
+			end
+		end
+	end
+	tryRemoteRequests()
+	tryDiscover()
+	tryPriority()
+	tryRefresh()
 	pumpSend()
 end
 
@@ -1079,10 +1393,12 @@ function GSX.StartChannelSync()
 	installFilter()
 	installChatHook()
 	refreshZone()
-	lastPulseAt = GetTime()
+	lastRefreshAt = GetTime()
 	resetPeerWatch()
 	if zoneKey then
 		requestZoneCache()
+		sendPresence()
+		beginWave()
 	end
 	frame:SetScript("OnEvent", onEvent)
 	frame:SetScript("OnUpdate", onUpdate)
@@ -1097,13 +1413,11 @@ function GSX.StopChannelSync()
 		return
 	end
 	running = false
-	for i = #rawQueue, 1, -1 do
-		rawQueue[i] = nil
-	end
+	clearRaw()
 	clearDump()
 	waveUntil = 0
-	substantialHeard = 0
-	sentSubstantial = 0
+	answersHeard = 0
+	sentAnswers = 0
 	for hex in pairs(seenWave) do
 		seenWave[hex] = nil
 	end
@@ -1111,11 +1425,20 @@ function GSX.StopChannelSync()
 	for hex in pairs(lastPulseShared) do
 		lastPulseShared[hex] = nil
 	end
+	for guid in pairs(dirtyLocal) do
+		dirtyLocal[guid] = nil
+	end
+	for guid in pairs(pendingR) do
+		pendingR[guid] = nil
+	end
 	lastPlayerChatAt = 0
 	lastPeerAt = 0
 	listenStartedAt = 0
 	pulsePaused = false
+	nextDiscoverAt = 0
 	replyAt = nil
+	targetReplyAt = nil
+	priorityAt = nil
 	if channelId and LeaveChannelByName then
 		pcall(LeaveChannelByName, CHANNEL_NAME)
 	end

@@ -163,18 +163,28 @@ end
 
 -- Inspect reply for guid: score whichever unit token currently points at it.
 local function handleInspectReply(guid)
+	if GSX.NormGuid then
+		guid = GSX.NormGuid(guid) or guid
+	end
 	local unit = nil
 	local isInspectUnit = false
-	if InspectFrame and InspectFrame:IsShown() and InspectFrame.unit and UnitGUID(InspectFrame.unit) == guid then
+	local function sameGuid(token)
+		local got = UnitGUID(token)
+		if GSX.NormGuid then
+			got = GSX.NormGuid(got)
+		end
+		return got == guid
+	end
+	if InspectFrame and InspectFrame:IsShown() and InspectFrame.unit and sameGuid(InspectFrame.unit) then
 		unit = InspectFrame.unit
 		isInspectUnit = true
-	elseif UnitExists("mouseover") and UnitGUID("mouseover") == guid then
+	elseif UnitExists("mouseover") and sameGuid("mouseover") then
 		unit = "mouseover"
-	elseif UnitExists("target") and UnitGUID("target") == guid then
+	elseif UnitExists("target") and sameGuid("target") then
 		unit = "target"
 	elseif GameTooltip and GameTooltip:IsShown() then
 		local _, tipUnit = GameTooltip:GetUnit()
-		if tipUnit and UnitExists(tipUnit) and UnitGUID(tipUnit) == guid then
+		if tipUnit and UnitExists(tipUnit) and sameGuid(tipUnit) then
 			unit = tipUnit
 		end
 	end

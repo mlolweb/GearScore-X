@@ -28,7 +28,7 @@ GSX.SCORING_REVISION = 21
 GSX.LOADING_TEXT = "..."
 GSX.OOR_TEXT = "...out of range"
 
-local cache = {}      -- [guid] = { gs, ilvl, time, status, name }
+local cache = {}      -- [guid] = { gs, ilvl, time, measuredAt, receivedAt, expiresAt, status, name }
 local queue = {}      -- priority-ordered FIFO of { guid, unit, priority, failCount }
 local inFlight = nil  -- { guid, unit, started, pollTries, epoch, priority, preemptInspect, restoreUnit, restoreGuid }
 local observe = nil   -- { guid, unit, started, pollTries, epoch } — Blizzard Inspect UI, no NotifyInspect
@@ -51,6 +51,25 @@ local PRIORITY_NEARBY = 20
 local GetTime = GetTime
 local UnitExists = UnitExists
 local UnitGUID = UnitGUID
+
+-- Canonical cache key: 0x + uppercase hex. Mock tokens that are not GUIDs pass through.
+function GSX.NormGuid(guid)
+	if type(guid) ~= "string" or guid == "" then
+		return nil
+	end
+	local hex = string.match(guid, "^0[xX]([0-9A-Fa-f]+)$")
+	if hex then
+		if #hex > 16 then
+			return nil
+		end
+		return "0x" .. string.upper(hex)
+	end
+	return guid
+end
+
+local function unitGuid(unit)
+	return GSX.NormGuid(UnitGUID(unit))
+end
 local UnitIsPlayer = UnitIsPlayer
 local UnitIsUnit = UnitIsUnit
 local UnitName = UnitName
@@ -106,7 +125,7 @@ local notifyGuid, notifyAt, notifyReplied = nil, 0, true
 local dataGuid = nil
 
 local function noteNotify(unit)
-	local guid = unit and UnitGUID(unit)
+	local guid = unit and unitGuid(unit)
 	notifyGuid = guid
 	notifyAt = GetTime()
 	notifyReplied = false
@@ -127,7 +146,7 @@ function GSX.HasInspectData(unit)
 	if not unit or not UnitExists(unit) then
 		return false
 	end
-	return trustedGuid(unit, UnitGUID(unit))
+	return trustedGuid(unit, unitGuid(unit))
 end
 
 local function callNotifyInspect(unit)
@@ -205,12 +224,49 @@ end
 
 GSX.IsDisplayedScore = isDisplayedScore
 
+local function scoreAge(entry)
+	if not entry then
+		return GSX.CACHE_TTL
+	end
+	local t = now()
+	if entry.measuredAt then
+		local age = t - entry.measuredAt
+		if age < 0 then
+			age = 0
+		end
+		return age
+	end
+	return t - (entry.time or 0)
+end
+
 local function isCacheFresh(entry)
 	if not entry or entry.status ~= "ready" then
 		return false
 	end
+	if entry.expiresAt then
+		return now() < entry.expiresAt
+	end
 	return (now() - (entry.time or 0)) < GSX.CACHE_TTL
 end
+
+local function stampFreshness(entry, age)
+	local t = now()
+	age = tonumber(age) or 0
+	if age < 0 then
+		age = 0
+	end
+	local ttl = GSX.CACHE_TTL or 300
+	if age > ttl then
+		age = ttl
+	end
+	entry.measuredAt = t - age
+	entry.receivedAt = t
+	entry.expiresAt = t + (ttl - age)
+	entry.time = t
+end
+
+GSX.ScoreAge = scoreAge
+GSX.IsCacheFresh = isCacheFresh
 
 -- A ready entry whose GearScore is 0 must not be treated as a cached score.
 local function purgeZeroScore(guid)
@@ -223,6 +279,7 @@ local function purgeZeroScore(guid)
 end
 
 function GSX.GetCached(guid)
+	guid = GSX.NormGuid(guid)
 	if not guid then
 		return nil
 	end
@@ -280,6 +337,7 @@ function GSX.GetCachedByName(name)
 end
 
 function GSX.InvalidateGuid(guid)
+	guid = GSX.NormGuid(guid)
 	if guid then
 		cache[guid] = nil
 		if GSX.ClearSlotTipLinks then
@@ -289,7 +347,7 @@ function GSX.InvalidateGuid(guid)
 end
 
 function GSX.InvalidatePlayer()
-	local guid = UnitGUID("player")
+	local guid = unitGuid("player")
 	if guid then
 		cache[guid] = nil
 		if GSX.ClearSlotTipLinks then
@@ -342,7 +400,7 @@ local function refreshOverlaysForGuid(guid)
 	if GSX.UpdateInspectOverlay then
 		GSX.UpdateInspectOverlay()
 	end
-	if guid and UnitGUID("player") == guid and GSX.UpdateCharacterOverlay then
+	if guid and unitGuid("player") == guid and GSX.UpdateCharacterOverlay then
 		GSX.UpdateCharacterOverlay()
 	end
 end
@@ -376,7 +434,7 @@ function GSX.ScheduleSlotTipCapture(unit, delay, fresh)
 	if not unit or not UnitExists(unit) or not UnitIsPlayer(unit) then
 		return
 	end
-	local guid = UnitGUID(unit)
+	local guid = unitGuid(unit)
 	if not guid then
 		return
 	end
@@ -438,7 +496,7 @@ local function pollInspectTipConfirm()
 	if not isInspectUIOpen() then
 		return
 	end
-	if not unit or not UnitExists(unit) or UnitGUID(unit) ~= guid then
+	if not unit or not UnitExists(unit) or unitGuid(unit) ~= guid then
 		return
 	end
 	inspectTipConfirmDone[guid] = true
@@ -526,7 +584,7 @@ end
 -- Same-gear inspect replies must not drop the tip-cache (resilience / real item links).
 -- An empty buffer is the gap after NotifyInspect, not a new snapshot.
 local function inspectReplyKeepsTipLinks(guid)
-	if not isInspectUIOpen() or not InspectFrame.unit or UnitGUID(InspectFrame.unit) ~= guid then
+	if not isInspectUIOpen() or not InspectFrame.unit or unitGuid(InspectFrame.unit) ~= guid then
 		return false
 	end
 	local linkSig, _, _, equipped = gearFingerprint(InspectFrame.unit)
@@ -613,7 +671,7 @@ local function scoreInspectUnitNow(unit)
 	if not unit or not UnitExists(unit) or not UnitIsPlayer(unit) then
 		return nil
 	end
-	local guid = UnitGUID(unit)
+	local guid = unitGuid(unit)
 	if not guid then
 		return nil
 	end
@@ -647,7 +705,7 @@ function GSX.ScoreInspectUnit(unit)
 	-- UpdateInspectOverlay -> RefreshFromInspectUI calls back in while a score is
 	-- still on the stack. A second entry that also fails to publish never returns.
 	if scoreInspectBusy then
-		local guid = unit and UnitGUID(unit)
+		local guid = unit and unitGuid(unit)
 		return guid and cache[guid] or nil
 	end
 	scoreInspectBusy = true
@@ -674,7 +732,7 @@ local function pollPendingSlotCapture()
 	local prevIlvl = pendingSlotCapture.prevIlvl
 	pendingSlotCapture = nil
 
-	if not unit or not UnitExists(unit) or UnitGUID(unit) ~= guid then
+	if not unit or not UnitExists(unit) or unitGuid(unit) ~= guid then
 		return
 	end
 
@@ -735,7 +793,7 @@ local function rescoreIfAggregateMismatch(unit, guid, entry)
 end
 
 function GSX.RescoreIfAggregateMismatch(unit)
-	local guid = unit and UnitGUID(unit)
+	local guid = unit and unitGuid(unit)
 	if not guid then
 		return nil
 	end
@@ -755,7 +813,7 @@ function GSX.RescoreUnitFromLinks(unit)
 	if not unit or not UnitExists(unit) or not UnitIsPlayer(unit) then
 		return nil
 	end
-	local guid = UnitGUID(unit)
+	local guid = unitGuid(unit)
 	if not guid then
 		return nil
 	end
@@ -817,7 +875,7 @@ function GSX.EnqueueInspect(unit, priority)
 	if GSX.IsEnemyOrOppositeFaction(unit) then
 		return false
 	end
-	local guid = UnitGUID(unit)
+	local guid = unitGuid(unit)
 	if not guid then
 		return false
 	end
@@ -882,12 +940,12 @@ function GSX.EnqueueInspect(unit, priority)
 end
 
 local function resolveUnitToken(guid, preferred)
-	if preferred and UnitExists(preferred) and UnitGUID(preferred) == guid then
+	if preferred and UnitExists(preferred) and unitGuid(preferred) == guid then
 		return preferred
 	end
 	for i = 1, #RESOLVE_TOKENS do
 		local token = RESOLVE_TOKENS[i]
-		if UnitExists(token) and UnitGUID(token) == guid then
+		if UnitExists(token) and unitGuid(token) == guid then
 			return token
 		end
 	end
@@ -895,7 +953,7 @@ local function resolveUnitToken(guid, preferred)
 	if nRaid > 0 then
 		for i = 1, nRaid do
 			local u = "raid" .. i
-			if UnitExists(u) and UnitGUID(u) == guid then
+			if UnitExists(u) and unitGuid(u) == guid then
 				return u
 			end
 		end
@@ -903,7 +961,7 @@ local function resolveUnitToken(guid, preferred)
 		local nParty = GetNumPartyMembers and GetNumPartyMembers() or 0
 		for i = 1, nParty do
 			local u = "party" .. i
-			if UnitExists(u) and UnitGUID(u) == guid then
+			if UnitExists(u) and unitGuid(u) == guid then
 				return u
 			end
 		end
@@ -930,6 +988,7 @@ end
 
 -- Ready score for tooltip display (TTL GetCached, else still-ready GUID entry).
 local function getDisplayCache(guid)
+	guid = GSX.NormGuid(guid)
 	local cached = GSX.GetCached(guid)
 	if cached then
 		return cached
@@ -952,9 +1011,22 @@ local function unixNow()
 	return time()
 end
 
--- Channel scores never replace a ready entry whose unix stamp is newer or equal.
--- A later local inspect writes origin "local" and wins until a newer stamp arrives.
-function GSX.MergeRemoteScore(guid, name, gs, ilvl, resilience, unixTime, zoneKey)
+local function clocksComparable(stamp)
+	local nowStamp = unixNow()
+	if not nowStamp or not stamp then
+		return false
+	end
+	local delta = nowStamp - stamp
+	if delta < 0 then
+		delta = -delta
+	end
+	return delta <= 86400
+end
+
+-- Channel scores merge by remaining measurement age. Wall-clock stamps are kept
+-- only when the two clocks look comparable, and never override a fresher local row.
+function GSX.MergeRemoteScore(guid, name, gs, ilvl, resilience, unixTime, zoneKey, age)
+	guid = GSX.NormGuid(guid)
 	if type(guid) ~= "string" or not string.match(guid, "^0x[0-9A-Fa-f]+$") then
 		return false
 	end
@@ -968,14 +1040,35 @@ function GSX.MergeRemoteScore(guid, name, gs, ilvl, resilience, unixTime, zoneKe
 	ilvl = math.floor(tonumber(ilvl) or -1)
 	resilience = math.floor(tonumber(resilience) or -1)
 	unixTime = tonumber(unixTime)
-	if ilvl < 0 or resilience < 0 or not unixTime or unixTime <= 0 then
+	if ilvl < 0 or resilience < 0 then
+		return false
+	end
+	local ttl = GSX.CACHE_TTL or 300
+	age = tonumber(age)
+	if not age then
+		if unixTime and clocksComparable(unixTime) then
+			age = (unixNow() or unixTime) - unixTime
+		else
+			age = 0
+		end
+	end
+	if age < 0 then
+		age = 0
+	end
+	if age > ttl then
 		return false
 	end
 	local entry = cache[guid]
 	if entry and entry.status == "ready" and isDisplayedScore(entry.gs) and entry.scoredRealItems
-		and entry.scoringRevision == GSX.SCORING_REVISION then
-		if unixTime <= (tonumber(entry.unix) or 0) then
+		and entry.scoringRevision == GSX.SCORING_REVISION and isCacheFresh(entry) then
+		local localAge = scoreAge(entry)
+		if age > localAge then
 			return false
+		end
+		if age == localAge then
+			if not (unixTime and clocksComparable(unixTime) and unixTime > (tonumber(entry.unix) or 0)) then
+				return false
+			end
 		end
 	end
 	if not entry then
@@ -985,8 +1078,12 @@ function GSX.MergeRemoteScore(guid, name, gs, ilvl, resilience, unixTime, zoneKe
 	entry.gs = gs
 	entry.ilvl = ilvl
 	entry.resilience = resilience
-	entry.time = now()
-	entry.unix = unixTime
+	stampFreshness(entry, age)
+	if unixTime and unixTime > 0 then
+		entry.unix = unixTime
+	elseif unixNow() then
+		entry.unix = unixNow() - age
+	end
 	entry.status = "ready"
 	entry.name = name
 	entry.reason = nil
@@ -998,6 +1095,9 @@ function GSX.MergeRemoteScore(guid, name, gs, ilvl, resilience, unixTime, zoneKe
 		entry.zone = zoneKey
 	end
 	notifyListeners(guid, entry)
+	if GSX.CancelRemoteScoreRequest then
+		GSX.CancelRemoteScoreRequest(guid)
+	end
 	return true
 end
 
@@ -1026,12 +1126,15 @@ function GSX.CollectZoneScores(zoneKey, localOnly)
 	local t = now()
 	for guid, entry in pairs(cache) do
 		local unix = entry and tonumber(entry.unix)
+		if (not unix or unix <= 0) and unixNow() then
+			unix = unixNow() - math.floor(scoreAge(entry))
+		end
 		if unix and unix > 0 and entry.zone == zoneKey and entry.status == "ready"
 			and isDisplayedScore(entry.gs) and entry.scoredRealItems
 			and entry.scoringRevision == GSX.SCORING_REVISION
 			and type(entry.name) == "string" and entry.name ~= "?"
 			and type(guid) == "string" and string.match(guid, "^0x[0-9A-Fa-f]+$")
-			and (t - (entry.time or 0)) < ttl
+			and isCacheFresh(entry)
 			and (not localOnly or entry.origin == "local") then
 			list[#list + 1] = {
 				guid = guid,
@@ -1040,7 +1143,8 @@ function GSX.CollectZoneScores(zoneKey, localOnly)
 				ilvl = math.floor(entry.ilvl or 0),
 				res = math.floor(entry.resilience or 0),
 				unix = unix,
-				seen = entry.time or 0,
+				age = math.floor(scoreAge(entry)),
+				seen = entry.receivedAt or entry.time or 0,
 			}
 		end
 	end
@@ -1060,6 +1164,7 @@ scoreUnitToCache = function(unit, guid)
 		end
 		return nil
 	end
+	guid = GSX.NormGuid(guid) or guid
 	local name = UnitName(unit) or (cache[guid] and cache[guid].name) or "?"
 	local gs, ilvl, resilience = GSX.GetScore(name, unit)
 	if gs == nil then
@@ -1092,6 +1197,9 @@ scoreUnitToCache = function(unit, guid)
 		return nil, true
 	end
 	local entry = cache[guid]
+	local prevGs = entry and entry.gs
+	local prevRes = entry and entry.resilience
+	local prevOrigin = entry and entry.origin
 	if not entry then
 		entry = {}
 		cache[guid] = entry
@@ -1099,7 +1207,7 @@ scoreUnitToCache = function(unit, guid)
 	entry.gs = gs
 	entry.ilvl = ilvl or 0
 	entry.resilience = resilience or 0
-	entry.time = now()
+	stampFreshness(entry, 0)
 	entry.status = "ready"
 	entry.name = name
 	entry.reason = nil
@@ -1115,12 +1223,15 @@ scoreUnitToCache = function(unit, guid)
 	end
 	local stamp = unixNow()
 	local prevUnix = tonumber(entry.unix)
-	if stamp and prevUnix and prevUnix >= stamp then
+	if stamp and prevUnix and prevUnix >= stamp and clocksComparable(prevUnix) then
 		stamp = prevUnix + 1
 	end
 	entry.unix = stamp
 	notifyListeners(guid, entry)
-	-- Live scores are published by the 15s packed pulse / zone reply, not per inspect.
+	if GSX.NoteLocalScore then
+		local changed = prevOrigin ~= "local" or prevGs ~= entry.gs or (prevRes or 0) ~= (entry.resilience or 0)
+		GSX.NoteLocalScore(guid, changed)
+	end
 	return entry
 end
 
@@ -1190,7 +1301,7 @@ finishFlightCleanup = function(preemptInspect, restoreUnit, restoreGuid)
 		return
 	end
 	local unit = InspectFrame.unit or restoreUnit
-	local guid = (unit and UnitGUID(unit)) or restoreGuid
+	local guid = (unit and unitGuid(unit)) or restoreGuid
 	if unit and guid then
 		queueInspectRestore(unit, guid)
 	end
@@ -1306,7 +1417,7 @@ restoreInspectBuffer = function()
 	if not unit or not UnitExists(unit) or not UnitIsPlayer(unit) then
 		return
 	end
-	local guid = UnitGUID(unit) or (pending and pending.guid)
+	local guid = unitGuid(unit) or (pending and pending.guid)
 	if not guid then
 		return
 	end
@@ -1330,7 +1441,7 @@ local function pollObserve()
 	if not unit then
 		if isInspectUIOpen() and InspectFrame.unit then
 			unit = InspectFrame.unit
-			if UnitGUID(unit) ~= guid then
+			if unitGuid(unit) ~= guid then
 				observe = nil
 				return
 			end
@@ -1367,7 +1478,7 @@ end
 
 -- Abort foreign GS work and free the inspect buffer for Blizzard's Inspect unit.
 yieldBufferToInspectUnit = function(unit)
-	local guid = unit and UnitGUID(unit)
+	local guid = unit and unitGuid(unit)
 	if inFlight then
 		if guid and inFlight.guid == guid then
 			-- Same unit: drop our flight ownership; Blizzard Inspect owns NotifyInspect.
@@ -1453,7 +1564,7 @@ local function startInspect(item)
 	local restoreUnit, restoreGuid = nil, nil
 	if preemptInspect and InspectFrame and InspectFrame.unit then
 		restoreUnit = InspectFrame.unit
-		restoreGuid = UnitGUID(restoreUnit)
+		restoreGuid = unitGuid(restoreUnit)
 	end
 
 	inFlight = {
@@ -1556,7 +1667,7 @@ function GSX.OnBlizzardNotifyInspect(unit)
 	if not unit or not UnitExists(unit) or not UnitIsPlayer(unit) then
 		return
 	end
-	local guid = UnitGUID(unit)
+	local guid = unitGuid(unit)
 	if not guid then
 		return
 	end
@@ -1578,7 +1689,7 @@ function GSX.RefreshFromInspectUI(unit)
 	if not unit or not UnitExists(unit) or not UnitIsPlayer(unit) then
 		return nil, "invalid"
 	end
-	local guid = UnitGUID(unit)
+	local guid = unitGuid(unit)
 	if not guid then
 		return nil, "invalid"
 	end
@@ -1664,7 +1775,7 @@ function GSX.RequestUnitScore(unit, priority)
 	if not unit or not UnitExists(unit) or not UnitIsPlayer(unit) then
 		return nil, "invalid"
 	end
-	local guid = UnitGUID(unit)
+	local guid = unitGuid(unit)
 	if not guid then
 		return nil, "invalid"
 	end
@@ -1734,13 +1845,16 @@ function GSX.RequestUnitScore(unit, priority)
 		entry.nextRetry = nil
 		cache[guid] = entry
 		notifyListeners(guid, entry)
+		if GSX.RequestRemoteScore then
+			GSX.RequestRemoteScore(guid)
+		end
 		return entry, "oor"
 	end
 
 	-- Inspect UI open: Inspect unit observes only; other-unit mouseover is priority 1 preempt.
 	if isInspectUIOpen() then
 		local inspUnit = InspectFrame.unit
-		if inspUnit and UnitGUID(inspUnit) == guid then
+		if inspUnit and unitGuid(inspUnit) == guid then
 			return GSX.RefreshFromInspectUI(inspUnit)
 		end
 		local ready = getDisplayCache(guid)
@@ -1819,7 +1933,7 @@ function GSX.WatchMouseoverLoading()
 	if not guid then
 		return
 	end
-	if not UnitExists("mouseover") or UnitGUID("mouseover") ~= guid then
+	if not UnitExists("mouseover") or unitGuid("mouseover") ~= guid then
 		return
 	end
 
@@ -1866,6 +1980,7 @@ function GSX.WatchMouseoverLoading()
 end
 
 function GSX.OnInspectReady(guid)
+	guid = GSX.NormGuid(guid)
 	if not guid then
 		return
 	end
@@ -1883,7 +1998,7 @@ function GSX.OnInspectReady(guid)
 	-- Restore path after mouseover preempt.
 	if pendingInspectRestore and pendingInspectRestore.guid == guid then
 		pendingInspectRestore = nil
-		if isInspectUIOpen() and InspectFrame.unit and UnitGUID(InspectFrame.unit) == guid then
+		if isInspectUIOpen() and InspectFrame.unit and unitGuid(InspectFrame.unit) == guid then
 			GSX.ScoreInspectUnit(InspectFrame.unit)
 			if GSX.UpdateInspectOverlay then
 				GSX.UpdateInspectOverlay()
@@ -1894,7 +2009,7 @@ function GSX.OnInspectReady(guid)
 	-- Blizzard Inspect UI: links just became ready — score without SetInventoryItem race.
 	if observe and observe.guid == guid then
 		local unit = resolveUnitToken(guid, observe.unit)
-		if (not unit) and isInspectUIOpen() and InspectFrame.unit and UnitGUID(InspectFrame.unit) == guid then
+		if (not unit) and isInspectUIOpen() and InspectFrame.unit and unitGuid(InspectFrame.unit) == guid then
 			unit = InspectFrame.unit
 		end
 		observe = nil
@@ -1903,7 +2018,7 @@ function GSX.OnInspectReady(guid)
 		end
 		return
 	end
-	if isInspectUIOpen() and InspectFrame.unit and UnitGUID(InspectFrame.unit) == guid then
+	if isInspectUIOpen() and InspectFrame.unit and unitGuid(InspectFrame.unit) == guid then
 		GSX.ScoreInspectUnit(InspectFrame.unit)
 	end
 end
@@ -1914,7 +2029,7 @@ local function enqueueGroup()
 		for i = 1, nRaid do
 			local u = "raid" .. i
 			if UnitExists(u) and not UnitIsUnit(u, "player") and UnitIsPlayer(u) then
-				local g = UnitGUID(u)
+				local g = unitGuid(u)
 				if g and not GSX.GetCached(g) then
 					GSX.EnqueueInspect(u, PRIORITY_GROUP)
 				end
@@ -1926,7 +2041,7 @@ local function enqueueGroup()
 	for i = 1, nParty do
 		local u = "party" .. i
 		if UnitExists(u) and UnitIsPlayer(u) then
-			local g = UnitGUID(u)
+			local g = unitGuid(u)
 			if g and not GSX.GetCached(g) then
 				GSX.EnqueueInspect(u, PRIORITY_GROUP)
 			end
@@ -1949,7 +2064,7 @@ local function considerNearby(unit, prio)
 	if not UnitIsFriend("player", unit) then
 		return
 	end
-	local g = UnitGUID(unit)
+	local g = unitGuid(unit)
 	if not g or GSX.GetCached(g) then
 		return
 	end
@@ -2046,7 +2161,7 @@ function GSX.NoteInspectGearMaybeChanged(unit)
 	if not InspectFrame.unit or not UnitIsUnit(unit, InspectFrame.unit) then
 		return
 	end
-	local guid = UnitGUID(unit)
+	local guid = unitGuid(unit)
 	if not guid or not inspectGearDiffers(unit, guid) then
 		return
 	end
@@ -2137,7 +2252,7 @@ end
 -- Live tooltip pass (every TIP_RESCORE_INTERVAL while a player tip is shown):
 -- re-NotifyInspect at a safe rate, rescore + cache from real links once the reply is in.
 function GSX.TipRefreshTick(unit, guid)
-	if not unit or not guid or not UnitExists(unit) or UnitGUID(unit) ~= guid then
+	if not unit or not guid or not UnitExists(unit) or unitGuid(unit) ~= guid then
 		return nil
 	end
 	if GSX.IsEnemyOrOppositeFaction(unit) then

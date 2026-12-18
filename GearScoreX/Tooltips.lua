@@ -223,6 +223,13 @@ local function applyUnitScoreLine(tooltip, entry, status)
 		leftText = LABEL_COL .. "GearScore:" .. LABEL_END .. " " .. VALUE_GRAY .. "N/A" .. LABEL_END
 		rightText = VALUE_GRAY .. "(iLevel: N/A)" .. LABEL_END
 	elseif st == "oor" or (entry and entry.reason == "oor") then
+		if GSX.RequestRemoteScore and tooltip and tooltip.GetUnit then
+			local _, tipUnit = tooltip:GetUnit()
+			local guid = tipUnit and UnitGUID(tipUnit)
+			if guid then
+				GSX.RequestRemoteScore(guid)
+			end
+		end
 		leftText = LABEL_COL .. "GearScore:" .. LABEL_END .. " " .. VALUE_GRAY .. (GSX.OOR_TEXT or "...out of range") .. LABEL_END
 		rightText = ""
 	elseif st == "loading" or st == "starting" or st == "ready" then
