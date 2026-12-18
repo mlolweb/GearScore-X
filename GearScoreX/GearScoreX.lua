@@ -134,6 +134,9 @@ local function becomeRuntimeReady()
 	if GSX.InitExtraFuncs then
 		GSX.InitExtraFuncs()
 	end
+	if GSX.StartChannelSync then
+		GSX.StartChannelSync()
+	end
 	GSX.ScheduleSlotTipCapture("player", 0.25, true)
 	GSX.UpdateCharacterOverlay()
 end

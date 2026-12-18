@@ -15,6 +15,9 @@ local lastAppliedIlvl = nil
 local lastAppliedRes = nil
 local tipRefreshElapsed = 0
 local tipRefreshGuid = nil
+-- Trusted mouseover interval passes for the unit on the tooltip. The first pass
+-- is often still transmog gear, so it is not broadcast.
+local tipPasses = {}
 
 local string_find = string.find
 local string_gsub = string.gsub
@@ -156,6 +159,46 @@ local function hasPlayerScore(entry)
 	return type(entry.gs) == "number" and entry.gs > 0
 end
 
+function GSX.NoteTooltipScorePass(guid)
+	if not guid then
+		return 0
+	end
+	tipPasses[guid] = (tipPasses[guid] or 0) + 1
+	return tipPasses[guid]
+end
+
+-- Inspect and paperdoll scores are not held. A mouseover score waits for a second interval pass.
+function GSX.TooltipScoreConfirmed(guid)
+	if not guid or guid ~= tooltipUnitGuid then
+		return true
+	end
+	return (tipPasses[guid] or 0) >= 2
+end
+
+local function clearTooltipPasses(guid)
+	if guid then
+		tipPasses[guid] = nil
+	end
+end
+
+-- Hover publishes the score on the tooltip. The inspect window is not required.
+-- The first interval pass is skipped; its GearScore is often still the transmog value.
+local function shareTooltipScore(tooltip, entry)
+	if not GSX.BroadcastScore or not entry or entry.origin == "channel" or entry.status ~= "ready" then
+		return
+	end
+	local unit = nil
+	if tooltip and tooltip.GetUnit then
+		local _, tipUnit = tooltip:GetUnit()
+		unit = tipUnit
+	end
+	local guid = (unit and UnitExists(unit) and UnitGUID(unit)) or tooltipUnitGuid
+	if not guid or (GSX.TooltipScoreConfirmed and not GSX.TooltipScoreConfirmed(guid)) then
+		return
+	end
+	GSX.BroadcastScore(guid, entry)
+end
+
 local function applyUnitScoreLine(tooltip, entry, status)
 	local leftText, rightText
 	local r, g, b = gray()
@@ -168,6 +211,22 @@ local function applyUnitScoreLine(tooltip, entry, status)
 	if entry and entry.status == "ready" and hasPlayerScore(entry) and (st == "oor" or st == "failed" or st == "loading") then
 		st = "ready"
 	end
+	-- Far mouseover cannot inspect, but a zone-cached score is still the score.
+	if st == "oor" and hasPlayerScore(entry) and entry.scoredRealItems
+		and entry.scoringRevision == GSX.SCORING_REVISION then
+		st = "ready"
+	end
+	-- The score may be stored under the guid the other player saw. Match the name.
+	if st == "oor" and GSX.GetCachedByName and tooltip and tooltip.GetUnit then
+		local tipName, tipUnit = tooltip:GetUnit()
+		local unitName = (tipUnit and UnitName(tipUnit)) or tipName
+		local byName = (type(unitName) == "string") and GSX.GetCachedByName(unitName) or nil
+		if byName and hasPlayerScore(byName) and byName.scoredRealItems
+			and byName.scoringRevision == GSX.SCORING_REVISION then
+			entry = byName
+			st = "ready"
+		end
+	end
 
 	if st == "ready" and hasPlayerScore(entry) then
 		local gs = entry.gs
@@ -177,6 +236,7 @@ local function applyUnitScoreLine(tooltip, entry, status)
 		local val = "|cff" .. rgbHex(r, g, b)
 		leftText = LABEL_COL .. "GearScore:" .. LABEL_END .. " " .. val .. gs .. LABEL_END
 		rightText = val .. "(iLevel: " .. ilvl .. ")" .. LABEL_END
+		shareTooltipScore(tooltip, entry)
 	elseif unscoreable or (entry and entry.reason == "faction") then
 		-- Enemy / opposite faction: gray N/A (not OOR).
 		leftText = LABEL_COL .. "GearScore:" .. LABEL_END .. " " .. VALUE_GRAY .. "N/A" .. LABEL_END
@@ -378,17 +438,24 @@ function GSX.HookSetUnit(tooltip)
 
 	local name, unit = tooltip:GetUnit()
 	if not name or not unit or not UnitExists(unit) then
+		clearTooltipPasses(tooltipUnitGuid)
 		tooltipUnitGuid = nil
 		setLastApplied(nil, nil, nil, nil, nil)
 		return
 	end
 	if not UnitIsPlayer(unit) then
+		clearTooltipPasses(tooltipUnitGuid)
 		tooltipUnitGuid = nil
 		setLastApplied(nil, nil, nil, nil, nil)
 		return
 	end
 
-	tooltipUnitGuid = UnitGUID(unit)
+	local guid = UnitGUID(unit)
+	if guid ~= tooltipUnitGuid then
+		clearTooltipPasses(tooltipUnitGuid)
+		clearTooltipPasses(guid)
+	end
+	tooltipUnitGuid = guid
 	if tipRefreshGuid ~= tooltipUnitGuid then
 		-- New unit: first live refresh pass on the next frame.
 		tipRefreshGuid = tooltipUnitGuid
@@ -554,6 +621,7 @@ function GSX.InitTooltips()
 	-- No SetInventoryItem → NotifyInspect hook (raced Blizzard Inspect and emptied slot tips).
 
 	GameTooltip:HookScript("OnHide", function(tip)
+		clearTooltipPasses(tooltipUnitGuid)
 		tooltipUnitGuid = nil
 		tipRefreshGuid = nil
 		tipRefreshElapsed = 0

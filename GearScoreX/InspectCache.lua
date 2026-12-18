@@ -246,13 +246,24 @@ function GSX.GetCached(guid)
 end
 
 -- Ready cache hit by character name (no unit/GUID required). Returns entry, guid.
+local function bareName(name)
+	if type(name) ~= "string" or name == "" then
+		return nil
+	end
+	local short = string.match(name, "^([^%-]+)")
+	if not short or short == "" then
+		return nil
+	end
+	return string.lower(short)
+end
+
 function GSX.GetCachedByName(name)
-	if not name or name == "" then
+	local needle = bareName(name)
+	if not needle then
 		return nil, nil
 	end
-	local needle = string.lower(name)
 	for guid, entry in pairs(cache) do
-		if entry and entry.name and string.lower(entry.name) == needle then
+		if entry and bareName(entry.name) == needle then
 			local fresh = GSX.GetCached(guid)
 			if fresh then
 				return fresh, guid
@@ -934,6 +945,91 @@ local function getDisplayCache(guid)
 	return nil
 end
 
+local function unixNow()
+	if type(time) ~= "function" then
+		return nil
+	end
+	return time()
+end
+
+-- Channel scores never replace a ready entry whose unix stamp is newer or equal.
+-- A later local inspect writes origin "local" and wins until a newer stamp arrives.
+function GSX.MergeRemoteScore(guid, name, gs, ilvl, resilience, unixTime, zoneKey)
+	if type(guid) ~= "string" or not string.match(guid, "^0x[0-9A-Fa-f]+$") then
+		return false
+	end
+	if type(name) ~= "string" or name == "" then
+		return false
+	end
+	if not isDisplayedScore(gs) then
+		return false
+	end
+	gs = math.floor(gs)
+	ilvl = math.floor(tonumber(ilvl) or -1)
+	resilience = math.floor(tonumber(resilience) or -1)
+	unixTime = tonumber(unixTime)
+	if ilvl < 0 or resilience < 0 or not unixTime or unixTime <= 0 then
+		return false
+	end
+	local entry = cache[guid]
+	if entry and entry.status == "ready" and isDisplayedScore(entry.gs) and entry.scoredRealItems
+		and entry.scoringRevision == GSX.SCORING_REVISION then
+		if unixTime <= (tonumber(entry.unix) or 0) then
+			return false
+		end
+	end
+	if not entry then
+		entry = {}
+		cache[guid] = entry
+	end
+	entry.gs = gs
+	entry.ilvl = ilvl
+	entry.resilience = resilience
+	entry.time = now()
+	entry.unix = unixTime
+	entry.status = "ready"
+	entry.name = name
+	entry.reason = nil
+	entry.nextRetry = nil
+	entry.scoredRealItems = true
+	entry.scoringRevision = GSX.SCORING_REVISION
+	entry.origin = "channel"
+	if type(zoneKey) == "string" and zoneKey ~= "" then
+		entry.zone = zoneKey
+	end
+	notifyListeners(guid, entry)
+	return true
+end
+
+-- Fresh ready scores tagged with this zone. Used to answer one packed zone reply.
+function GSX.CollectZoneScores(zoneKey)
+	if type(zoneKey) ~= "string" or zoneKey == "" then
+		return nil
+	end
+	local list = {}
+	local ttl = GSX.CACHE_TTL or 300
+	local t = now()
+	for guid, entry in pairs(cache) do
+		local unix = entry and tonumber(entry.unix)
+		if unix and unix > 0 and entry.zone == zoneKey and entry.status == "ready"
+			and isDisplayedScore(entry.gs) and entry.scoredRealItems
+			and entry.scoringRevision == GSX.SCORING_REVISION
+			and type(entry.name) == "string" and entry.name ~= "?"
+			and type(guid) == "string" and string.match(guid, "^0x[0-9A-Fa-f]+$")
+			and (t - (entry.time or 0)) < ttl then
+			list[#list + 1] = {
+				guid = guid,
+				name = entry.name,
+				gs = math.floor(entry.gs),
+				ilvl = math.floor(entry.ilvl or 0),
+				res = math.floor(entry.resilience or 0),
+				unix = unix,
+			}
+		end
+	end
+	return list
+end
+
 -- Returns entry, zeroRejected.
 -- zeroRejected: computed GearScore was 0 (or less). Nothing was written.
 -- A previous non-zero ready score is kept and returned instead.
@@ -993,7 +1089,24 @@ scoreUnitToCache = function(unit, guid)
 	entry.nextRetry = nil
 	entry.scoredRealItems = true
 	entry.scoringRevision = GSX.SCORING_REVISION
+	entry.origin = "local"
+	if GSX.GetSyncZoneKey then
+		local zoneKey = GSX.GetSyncZoneKey()
+		if zoneKey then
+			entry.zone = zoneKey
+		end
+	end
+	local stamp = unixNow()
+	local prevUnix = tonumber(entry.unix)
+	if stamp and prevUnix and prevUnix >= stamp then
+		stamp = prevUnix + 1
+	end
+	entry.unix = stamp
 	notifyListeners(guid, entry)
+	-- Mouseover waits until the tip interval has scored this unit twice.
+	if GSX.BroadcastScore and (not GSX.TooltipScoreConfirmed or GSX.TooltipScoreConfirmed(guid)) then
+		GSX.BroadcastScore(guid, entry)
+	end
 	return entry
 end
 
@@ -1584,12 +1697,22 @@ function GSX.RequestUnitScore(unit, priority)
 
 	local inRange = canInspectUnit(unit)
 
-	-- Out of range: show prior mouseover cache; never wipe it for missing tip links.
+	-- Out of range: a score already in the cache (ours or from the zone channel) still shows.
 	if not inRange then
 		if displayCache then
 			return displayCache, "ready"
 		end
+		local named = UnitName(unit)
+		if named and GSX.GetCachedByName then
+			local byName = GSX.GetCachedByName(named)
+			if byName and byName.status == "ready" and isDisplayedScore(byName.gs) then
+				return byName, "ready"
+			end
+		end
 		local entry = cache[guid] or {}
+		if entry.status == "ready" and isDisplayedScore(entry.gs) and entry.scoredRealItems then
+			return entry, "ready"
+		end
 		entry.status = "oor"
 		entry.reason = "oor"
 		entry.name = UnitName(unit) or entry.name
@@ -2023,6 +2146,10 @@ function GSX.TipRefreshTick(unit, guid)
 		tipCaptureGuid = guid
 		tipCaptureAt = t
 		GSX.CaptureSlotTipLinks(unit, true, false)
+	end
+	-- First trusted pass often still sums transmog. Broadcast only from the second pass on.
+	if GSX.NoteTooltipScorePass then
+		GSX.NoteTooltipScorePass(guid)
 	end
 	return scoreUnitToCache(unit, guid) or getDisplayCache(guid)
 end

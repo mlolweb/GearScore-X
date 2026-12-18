@@ -9,4 +9,5 @@ Score.lua
 InspectCache.lua
 Tooltips.lua
 CharacterUI.lua
+ChannelSync.lua
 GearScoreX.lua
