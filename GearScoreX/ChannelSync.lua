@@ -23,6 +23,9 @@ local MIN_SUBSTANTIAL = 3
 local WAVE_TTL = 8
 -- One packed local-cache line every PULSE_INTERVAL (not per mouseover/inspect).
 local PULSE_INTERVAL = 15
+-- After this many pulses in a row with the same GearScore and resilience, omit that player
+-- until one of those two changes. Zone Q replies are not capped.
+local PULSE_REPEAT_CAP = 5
 -- Hold every GSX send while the player is typing, and for 10s after the last chat line.
 -- A new player line restarts the 10s. Addon CHANNEL sends do not count as player chat.
 local CHAT_HOLD = 10
@@ -67,6 +70,7 @@ local dumpRows = {}
 local dumpHeader = nil
 local dumpMode = nil -- "pulse" or "reply"
 local lastPulseAt = 0
+local pulseRepeats = {}
 local lastPlayerChatAt = 0
 local playerSending = false
 local chatHookInstalled = false
@@ -656,6 +660,43 @@ local function noteSentBatch(body, substantial)
 	end
 end
 
+local function pulseRepeatKey(hex)
+	return (zoneKey or "") .. "\0" .. hex
+end
+
+-- True when this zone already got PULSE_REPEAT_CAP pulses of this GearScore and resilience.
+local function pulseRepeatCapped(hex, gs, res)
+	if type(gs) ~= "number" or type(res) ~= "number" then
+		return false
+	end
+	local prev = pulseRepeats[pulseRepeatKey(hex)]
+	if not prev or prev.gs ~= gs or prev.res ~= res then
+		return false
+	end
+	return prev.n >= PULSE_REPEAT_CAP
+end
+
+local function notePulseBody(body)
+	if type(body) ~= "string" or body == "" or not zoneKey then
+		return
+	end
+	for rec in string_gmatch(body, "[^;]+") do
+		local gsText, resText, hex = string_match(rec, "^%a+:(%d+):%d+:(%d+):%d+:([0-9A-Fa-f]+)$")
+		local gs = tonumber(gsText)
+		local res = tonumber(resText)
+		if gs and res and hex then
+			hex = string_lower(hex)
+			local key = pulseRepeatKey(hex)
+			local prev = pulseRepeats[key]
+			if not prev or prev.gs ~= gs or prev.res ~= res then
+				pulseRepeats[key] = { gs = gs, res = res, n = 1 }
+			else
+				prev.n = prev.n + 1
+			end
+		end
+	end
+end
+
 -- mode "pulse": one packed line of local scores (periodic share).
 -- mode "reply": answer a zone Q (answer cap + skip ids already heard this wave).
 local function sendZoneDump(mode)
@@ -692,7 +733,13 @@ local function sendZoneDump(mode)
 		end
 		if hex and string_match(row.name, "^%a+$") and #row.name <= MAX_NAME then
 			hex = string_lower(hex)
-			if mode == "pulse" or not seenWave[hex] then
+			local include = false
+			if mode == "pulse" then
+				include = not pulseRepeatCapped(hex, row.gs, row.res)
+			else
+				include = not seenWave[hex]
+			end
+			if include then
 				dumpRows[#dumpRows + 1] = {
 					hex = hex,
 					rec = string_format("%s:%d:%d:%d:%d:%s", row.name, row.gs, row.ilvl, row.res, age, hex),
@@ -851,9 +898,12 @@ local function pumpSend()
 	end
 	local payload, substantial, body, mode = takeDumpMessage()
 	if payload then
-		sendPayload(payload)
+		local sentOk = sendPayload(payload)
 		if mode == "pulse" then
 			lastPulseAt = GetTime()
+			if sentOk then
+				notePulseBody(body)
+			end
 		elseif mode == "reply" then
 			noteSentBatch(body, substantial)
 		end
@@ -1052,6 +1102,9 @@ function GSX.StopChannelSync()
 	sentSubstantial = 0
 	for hex in pairs(seenWave) do
 		seenWave[hex] = nil
+	end
+	for key in pairs(pulseRepeats) do
+		pulseRepeats[key] = nil
 	end
 	lastPlayerChatAt = 0
 	replyAt = nil
