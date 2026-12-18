@@ -26,6 +26,9 @@ local PULSE_INTERVAL = 15
 -- A pulse may use several paced lines so older scores are not dropped after the first packet.
 -- Leftovers wait for the next pulse, and scores that waited longest go first.
 local PULSE_LINE_CAP = 8
+-- No same-zone packet from another GearScoreX user for this long: stop pulsing.
+-- A zone Q, or another user's B/UPD, starts the pulses again.
+local PEER_SILENCE = 60
 -- Hold every GSX send while the player is typing, and for 10s after the last chat line.
 -- A new player line restarts the 10s. Addon CHANNEL sends do not count as player chat.
 local CHAT_HOLD = 10
@@ -70,8 +73,12 @@ local dumpMode = nil -- "pulse" or "reply"
 local lastPulseAt = 0
 local pulseLinesSent = 0
 local lastPulseShared = {}
+local lastPeerAt = 0
+local listenStartedAt = 0
+local pulsePaused = false
 local lastPlayerChatAt = 0
 local chatHookInstalled = false
+local clearDump
 
 local GetTime = GetTime
 local UnitName = UnitName
@@ -426,12 +433,48 @@ local function requestZoneCache()
 	enqueueRaw(PREFIX .. "#Q#" .. zoneRaw, true)
 end
 
+local function notePeer()
+	lastPeerAt = GetTime()
+	pulsePaused = false
+end
+
+local function resetPeerWatch()
+	lastPeerAt = 0
+	listenStartedAt = GetTime()
+	pulsePaused = false
+	if dumpMode == "pulse" then
+		clearDump()
+	end
+end
+
+-- True while a same-zone peer was heard recently, or during the first minute of listening.
+local function pulseAllowed()
+	if pulsePaused then
+		return false
+	end
+	local now = GetTime()
+	local since = lastPeerAt
+	if since <= 0 then
+		since = listenStartedAt
+	end
+	if since > 0 and (now - since) >= PEER_SILENCE then
+		pulsePaused = true
+		if dumpMode == "pulse" then
+			clearDump()
+		end
+		return false
+	end
+	return true
+end
+
 local function syncZone(allowRequest)
 	local prev = zoneKey
 	refreshZone()
 	if not allowRequest or not running or not zoneKey or zoneKey == prev then
 		return
 	end
+	-- Peers from the previous zone do not count here.
+	resetPeerWatch()
 	requestZoneCache()
 end
 
@@ -446,7 +489,7 @@ local function hexOfGuid(guid)
 	return hex
 end
 
-local function clearDump()
+clearDump = function()
 	for i = #dumpRows, 1, -1 do
 		dumpRows[i] = nil
 	end
@@ -796,6 +839,9 @@ local function scheduleZoneReply()
 end
 
 local function tryPulse()
+	if not pulseAllowed() then
+		return
+	end
 	local now = GetTime()
 	if (now - lastPulseAt) < PULSE_INTERVAL then
 		return
@@ -847,6 +893,9 @@ local function pumpSend()
 		sendPayload(tremove(rawQueue, 1))
 		return
 	end
+	if dumpMode == "pulse" and not pulseAllowed() then
+		return
+	end
 	local payload, substantial, body, mode = takeDumpMessage()
 	if payload then
 		local sentOk = sendPayload(payload)
@@ -883,6 +932,7 @@ local function handleBatch(msg, sender)
 	if not rev or not base or rev ~= GSX.SCORING_REVISION or not acceptableStamp(base) then
 		return false
 	end
+	notePeer()
 	noteHeardBatch(sender, body)
 	local ttl = GSX.CACHE_TTL or 300
 	local changed = false
@@ -908,6 +958,7 @@ local function handleRequest(msg)
 	if not zone or not zoneKey or normZone(zone) ~= zoneKey then
 		return false
 	end
+	notePeer()
 	scheduleZoneReply()
 	return true
 end
@@ -932,6 +983,7 @@ function GSX.HandleChannelMessage(msg, sender, channelString, channelName)
 	if not packet or not GSX.MergeRemoteScore then
 		return false
 	end
+	notePeer()
 	return GSX.MergeRemoteScore(packet.guid, packet.name, packet.gs, packet.ilvl, packet.res, packet.stamp, zoneKey) and true or false
 end
 
@@ -1028,6 +1080,7 @@ function GSX.StartChannelSync()
 	installChatHook()
 	refreshZone()
 	lastPulseAt = GetTime()
+	resetPeerWatch()
 	if zoneKey then
 		requestZoneCache()
 	end
@@ -1059,6 +1112,9 @@ function GSX.StopChannelSync()
 		lastPulseShared[hex] = nil
 	end
 	lastPlayerChatAt = 0
+	lastPeerAt = 0
+	listenStartedAt = 0
+	pulsePaused = false
 	replyAt = nil
 	if channelId and LeaveChannelByName then
 		pcall(LeaveChannelByName, CHANNEL_NAME)
