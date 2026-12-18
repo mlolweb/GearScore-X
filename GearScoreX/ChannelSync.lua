@@ -23,8 +23,8 @@ local MIN_SUBSTANTIAL = 3
 local WAVE_TTL = 8
 -- One packed local-cache line every PULSE_INTERVAL (not per mouseover/inspect).
 local PULSE_INTERVAL = 15
--- Soft-delay the pulse if this many of our chat lines left in the last CHAT_BUSY_WINDOW.
-local CHAT_BUSY_WINDOW = 4
+-- Soft-delay the pulse ~2–4s after a short burst of the player's own (non-CHANNEL) chat.
+local CHAT_BUSY_WINDOW = 3
 local CHAT_BUSY_COUNT = 2
 local MAX_GS = 100000
 local MAX_ILVL = 400
