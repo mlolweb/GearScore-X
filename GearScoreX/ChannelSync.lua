@@ -23,7 +23,7 @@ local MIN_SUBSTANTIAL = 3
 local WAVE_TTL = 8
 -- One packed local-cache line every PULSE_INTERVAL (not per mouseover/inspect).
 local PULSE_INTERVAL = 15
--- Hold every GSX send while the chat box is open, and for 10s after the player's last chat line.
+-- Hold every GSX send while the player is typing, and for 10s after the last chat line.
 -- A new player line restarts the 10s. Addon CHANNEL sends do not count as player chat.
 local CHAT_HOLD = 10
 local MAX_GS = 100000
@@ -506,34 +506,34 @@ local function clearDump()
 	dumpMode = nil
 end
 
-local function boxOpen(box)
-	if not box then
+-- 3.3.5 IM chat leaves the edit box shown at low alpha when nobody is typing.
+-- IsShown/IsVisible stay true, so those must not hold the pulse or it never sends.
+-- ChatEdit_ActivateChat sets the active window and focus; deactivate clears both.
+local function boxHasFocus(box)
+	if not box or not box.HasFocus then
 		return false
 	end
-	if box.IsVisible and box:IsVisible() then
-		return true
-	end
-	if box.IsShown and box:IsShown() then
-		return true
-	end
-	return false
+	return box:HasFocus()
 end
 
--- 3.3.5 uses ChatFrameEditBox. Some clients also have ChatFrameNEditBox.
 local function chatBoxOpen()
 	if type(ChatEdit_GetActiveWindow) == "function" then
 		local box = ChatEdit_GetActiveWindow()
-		if box == true or boxOpen(box) then
-			return true
+		if not box then
+			return false
 		end
+		if box.HasFocus and not box:HasFocus() then
+			return false
+		end
+		return true
 	end
-	if boxOpen(_G.ChatFrameEditBox) then
+	if boxHasFocus(_G.ChatFrameEditBox) then
 		return true
 	end
 	local windows = NUM_CHAT_WINDOWS or 10
 	local i
 	for i = 1, windows do
-		if boxOpen(_G["ChatFrame" .. i .. "EditBox"]) then
+		if boxHasFocus(_G["ChatFrame" .. i .. "EditBox"]) then
 			return true
 		end
 	end
